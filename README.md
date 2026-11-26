@@ -224,9 +224,12 @@ one proxied CNAME per hostname. Re-running is safe.
 | `tailnet` | DNS-only A to `site.tailnetIngress` | nginx on that host → origin | tailnet membership |
 | `direct` | DNS-only A to the machine's tailnet address | straight to the app, every port | tailnet membership |
 
-A `tailnet` host is plain HTTP on purpose: the proxy does not terminate TLS, so
-this only works while HSTS does not cover subdomains (`zones settings edit
-security_header` with `include_subdomains: false`). `apply` writes
+A `tailnet` host is served by nginx on both 80 and 443. The certificate is a
+Let's Encrypt wildcard lineage (`tailnet-wildcard`), issued through certbot's
+`dns-cloudflare` plugin and renewed by its timer, so a browser's HTTPS upgrade
+lands somewhere valid. The zone's HSTS still does not cover subdomains
+(`include_subdomains: false`), which is what keeps `direct` port URLs such as
+`<slug>.<apex>:8282` working over plain HTTP. `apply` writes
 `tunnel/.generated/tailnet-ingress.nginx.conf` from the same inventory; deploy
 it to `/etc/nginx/sites-available/tailnet-ingress` on `site.tailnetIngress`
 and reload nginx. `aliases` publishes extra hostnames for one service without a

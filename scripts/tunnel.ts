@@ -101,6 +101,14 @@ ingress.push({ service: 'http_status:404' })
 
 // ------------------------------------------------- tailnet ingress config
 
+/**
+ * Wildcard certificate the tailnet proxy serves, renewed by certbot's timer.
+ * Kept out of the committed values so a checkout stays generic; override with
+ * TAILNET_TLS_CERT / TAILNET_TLS_KEY when the lineage has another name.
+ */
+const TLS_CERT = process.env.TAILNET_TLS_CERT ?? '/etc/letsencrypt/live/tailnet-wildcard/fullchain.pem'
+const TLS_KEY = process.env.TAILNET_TLS_KEY ?? '/etc/letsencrypt/live/tailnet-wildcard/privkey.pem'
+
 /** nginx vhosts for the tailnet proxy, generated from the same inventory. */
 function tailnetIngressConf(): string {
   const lines = [
@@ -109,6 +117,9 @@ function tailnetIngressConf(): string {
     '# Deploy on the host at site.tailnetIngress:',
     '#   /etc/nginx/sites-available/tailnet-ingress',
     '# then `nginx -t && systemctl reload nginx`.',
+    '#',
+    '# The wildcard certificate comes from certbot (dns-cloudflare), which renews',
+    '# it and reloads nginx through its deploy hook.',
     '',
     'map $http_upgrade $connection_upgrade {',
     '    default upgrade;',
@@ -117,6 +128,10 @@ function tailnetIngressConf(): string {
     '',
     'server {',
     '    listen 80 default_server;',
+    '    listen 443 ssl default_server;',
+    '    http2 on;',
+    `    ssl_certificate ${TLS_CERT};`,
+    `    ssl_certificate_key ${TLS_KEY};`,
     '    server_name _;',
     '    return 404;',
     '}',
@@ -131,6 +146,10 @@ function tailnetIngressConf(): string {
       `# ${service.name}`,
       'server {',
       '    listen 80;',
+      '    listen 443 ssl;',
+      '    http2 on;',
+      `    ssl_certificate ${TLS_CERT};`,
+      `    ssl_certificate_key ${TLS_KEY};`,
       `    server_name ${hostnames(service).join(' ')};`,
       '    client_max_body_size 0;',
       '',

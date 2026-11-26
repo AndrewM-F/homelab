@@ -272,12 +272,13 @@ export function parseInventory(raw: unknown): Inventory {
 }
 
 /**
- * Public URL for a service on the apex domain. Tailnet-gated services are
- * plain HTTP: the tailnet proxy does not terminate TLS, and HSTS on the apex
- * deliberately does not cover subdomains.
+ * Public URL for a service on the apex domain. `direct` services are plain
+ * HTTP because they point at the machine itself (ZimaOS has no TLS listener),
+ * so its port endpoints keep working. The tailnet proxy terminates TLS with a
+ * wildcard certificate, so `tailnet` services are HTTPS like the edge ones.
  */
 export function publicUrl(inventory: Inventory, service: Service): string {
   const path = service.path ?? ''
-  const scheme = service.gate === 'tailnet' || service.gate === 'direct' ? 'http' : 'https'
+  const scheme = service.gate === 'direct' ? 'http' : 'https'
   return `${scheme}://${service.slug}.${inventory.site.apex}${path}`
 }
