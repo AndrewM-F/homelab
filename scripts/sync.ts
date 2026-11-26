@@ -155,11 +155,16 @@ writeFileSync(COLLECTOR_CONFIG, JSON.stringify(collectorConfig, null, 2) + '\n',
 
 // ----------------------------------------------------------------- report
 
-const tunnelHosts = inventory.services.filter((service) => service.origin)
+const tunnelHosts = inventory.services.filter(
+  (service) => service.origin && service.gate !== 'tailnet' && service.gate !== 'direct',
+)
+const tailnetHosts = inventory.services.filter(
+  (service) => service.gate === 'tailnet' || service.gate === 'direct',
+)
 const connectHosts = inventory.services.filter((service) => service.connect)
 
 console.log(`sync: ${inventory.services.length} services across ${inventory.machines.length} machines`)
-console.log(`      ${tunnelHosts.length} tunnel hostnames, ${connectHosts.length} connect pages`)
+console.log(`      ${tunnelHosts.length} tunnel hostnames, ${tailnetHosts.length} tailnet-only, ${connectHosts.length} connect pages`)
 console.log(`      wrote ${DEV_VARS.replace(ROOT + '/', '')}`)
 console.log(`      wrote ${COLLECTOR_CONFIG.replace(ROOT + '/', '')}`)
 for (const warning of warnings) console.warn(`      warn: ${warning}`)

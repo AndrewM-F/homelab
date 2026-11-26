@@ -2,7 +2,8 @@
   "site": {
     "title": "homelab",
     "subtitle": "operations",
-    "apex": "example.com"
+    "apex": "example.com",
+    "tailnetIngress": "100.64.0.10"
   },
   "deploy": {
     "worker": "homelab",
@@ -126,6 +127,20 @@
       "tags": [
         "streaming"
       ],
+      "icon": "jellyfin"
+    },
+    {
+      "slug": "remote-media",
+      "name": "Media server (tailnet only)",
+      "description": "Never touches Cloudflare; resolves to the tailnet proxy below.",
+      "category": "Media",
+      "machine": "nas",
+      "origin": "http://10.0.0.21:8096",
+      "gate": "tailnet",
+      "aliases": [
+        "media-alt"
+      ],
+      "stripForwardedFor": true,
       "icon": "jellyfin"
     },
     {

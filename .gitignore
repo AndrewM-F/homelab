@@ -19,3 +19,6 @@ collector/config.json
 
 # Python bytecode from running the collector locally.
 __pycache__/
+
+# Generated tailnet nginx config (contains real addresses)
+tunnel/.generated/

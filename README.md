@@ -3,9 +3,14 @@
 A private operations dashboard for a homelab, served from Cloudflare's edge.
 
 Every service gets its own subdomain — `jellyfin.<apex>`, `proxmox.<apex>`,
-`vault.<apex>` — reverse-proxied through a Cloudflare Tunnel. Nothing is exposed
-on the router, no inbound ports are opened, and every hostname is gated by
-Cloudflare Access before a single byte reaches the origin.
+`vault.<apex>`. By default it is reverse-proxied through a Cloudflare Tunnel:
+nothing is exposed on the router, no inbound ports are opened, and Cloudflare
+Access gates the hostname before a single byte reaches the origin.
+
+A service can opt out with `gate`. `"tailnet"` publishes a DNS-only A record to
+the tailnet reverse proxy; `"direct"` points at the machine's own tailnet
+address so every port on it works. Neither touches Cloudflare, and both are
+reachable only from the tailnet or the LAN.
 
 The dashboard itself shows live CPU, memory, disk and network per virtual
 machine and container, plus a health probe for each service.
@@ -143,7 +148,7 @@ detail has to live in git.
 
 ```jsonc
 {
-  "site": { "title": "homelab", "apex": "example.com" },
+  "site": { "title": "homelab", "apex": "example.com", "tailnetIngress": "100.64.0.10" },
   "deploy": {
     "worker": "homelab",                  // the Worker `bun run deploy` pushes to
     "kvNamespaceId": "<from cf kv namespaces create --title INVENTORY>"
@@ -163,6 +168,9 @@ detail has to live in git.
       "machine": "nas",              // links the card to a machine
       "icon": "jellyfin",            // logo key, see src/lib/logos.ts
       "origin": "http://10.0.0.21:8096",
+      "gate": "tailnet",            // edge (default) | tailnet | direct
+      "aliases": ["media-alt"],      // extra hostnames, no extra card
+      "stripForwardedFor": true,    // drop X-Real-IP / X-Forwarded-For
       "probeUrl": "http://10.0.0.21:8096/health",
       "originTLS": "skip",           // self-signed origin
       "originName": "nas.internal",  // SNI override
@@ -207,6 +215,23 @@ reach the collector, and that address is deliberately not hard-coded.
 
 `plan` prints the ingress table. `apply` pushes it to the tunnel and reconciles
 one proxied CNAME per hostname. Re-running is safe.
+
+`gate` decides how a hostname is published:
+
+| `gate` | DNS | Path | Gate |
+| --- | --- | --- | --- |
+| `edge` (default) | proxied CNAME to the tunnel | Cloudflare → cloudflared | Cloudflare Access |
+| `tailnet` | DNS-only A to `site.tailnetIngress` | nginx on that host → origin | tailnet membership |
+| `direct` | DNS-only A to the machine's tailnet address | straight to the app, every port | tailnet membership |
+
+A `tailnet` host is plain HTTP on purpose: the proxy does not terminate TLS, so
+this only works while HSTS does not cover subdomains (`zones settings edit
+security_header` with `include_subdomains: false`). `apply` writes
+`tunnel/.generated/tailnet-ingress.nginx.conf` from the same inventory; deploy
+it to `/etc/nginx/sites-available/tailnet-ingress` on `site.tailnetIngress`
+and reload nginx. `aliases` publishes extra hostnames for one service without a
+second dashboard card, and `stripForwardedFor` drops the two client-IP headers
+before an origin that rejects them.
 
 ### 3. Collector
 
@@ -533,10 +558,12 @@ verified by pointing a hostname at a header-dumping listener: the header still
 arrived after a `remove` rule in `http_request_late_transform`. SABnzbd's
 `host_whitelist` no longer overrides the check either.
 
-`tunnel/sabnzbd-header-strip.nginx.conf` sits in the tunnel container and proxies
-the hostname to the app with the header stripped, which is the first hop that is
-downstream of both. Anything else that refuses proxied traffic can be added the
-same way.
+`tunnel/sabnzbd-header-strip.nginx.conf` shows the equivalent hop for a host
+that is still on the tunnel: it proxies the hostname to the app with the header
+stripped, which is the first point downstream of both Cloudflare and the
+connector. A `tailnet`-gated service does the same thing inline — set
+`stripForwardedFor: true` and the generated tailnet ingress drops both client-IP
+headers.
 
 ## Backups
 
@@ -592,8 +619,8 @@ dashboard is a static picture behind Cloudflare.
   When that lands, this repo is a two-line dependency bump plus `@solidjs/web`
   in the JSX config.
 - Native clients (a TV Jellyfin app, for example) cannot complete an interactive
-  Access login. Point those at the tailnet address instead, or add a bypass
-  policy scoped to a specific hostname.
+  Access login. Give them a `tailnet`-gated hostname (or the tailnet address),
+  not an Access bypass policy.
 - Web terminals and admin shells are intentionally not published. If you add
   one, it is protected by Access alone — decide that deliberately.
 

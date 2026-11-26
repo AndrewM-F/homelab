@@ -6,6 +6,12 @@
  *
  *     jellyfin.<apex>      ──▶  http://<tailnet-ip>:8097
  *
+ * The exception is a service with `gate: "tailnet"` or `gate: "direct"`: it
+ * gets a DNS-only A record instead, so traffic never reaches Cloudflare. A
+ * `tailnet` service points at `site.tailnetIngress`, whose reverse proxy is
+ * generated here; a `direct` service points at the machine's own tailnet
+ * address so every port on it works.
+ *
  * The ingress table lives in Cloudflare (remotely-managed tunnel), so this
  * repository never contains internal addresses. Re-running is safe: the tunnel
  * config is replaced wholesale and DNS records are updated in place.
@@ -14,7 +20,7 @@
  *   bun run tunnel apply --tunnel <id>   push config + DNS
  */
 
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseInventory } from '../src/lib/inventory'
 import type { Service } from '../src/lib/types'
@@ -56,7 +62,15 @@ interface IngressEntry {
   }
 }
 
-const tunnelServices: Service[] = inventory.services.filter((service) => service.origin)
+const tunnelServices: Service[] = inventory.services.filter(
+  (service) => service.origin && service.gate !== 'tailnet' && service.gate !== 'direct',
+)
+const tailnetServices: Service[] = inventory.services.filter((service) => service.gate === 'tailnet')
+const directServices: Service[] = inventory.services.filter((service) => service.gate === 'direct')
+
+function hostnames(service: Service): string[] {
+  return [service.slug, ...(service.aliases ?? [])].map((label) => `${label}.${inventory.site.apex}`)
+}
 
 const ingress: IngressEntry[] = tunnelServices.map((service) => {
   const entry: IngressEntry = { hostname: `${service.slug}.${inventory.site.apex}`, service: service.origin! }
@@ -85,6 +99,59 @@ ingress.push({ hostname: `metrics.${inventory.site.apex}`, service: collectorOri
 
 ingress.push({ service: 'http_status:404' })
 
+// ------------------------------------------------- tailnet ingress config
+
+/** nginx vhosts for the tailnet proxy, generated from the same inventory. */
+function tailnetIngressConf(): string {
+  const lines = [
+    '# Generated from inventory.local.json by `bun run tunnel apply`. Do not edit.',
+    '#',
+    '# Deploy on the host at site.tailnetIngress:',
+    '#   /etc/nginx/sites-available/tailnet-ingress',
+    '# then `nginx -t && systemctl reload nginx`.',
+    '',
+    'map $http_upgrade $connection_upgrade {',
+    '    default upgrade;',
+    "    ''      close;",
+    '}',
+    '',
+    'server {',
+    '    listen 80 default_server;',
+    '    server_name _;',
+    '    return 404;',
+    '}',
+  ]
+
+  for (const service of tailnetServices) {
+    const forwarded = service.stripForwardedFor
+      ? ['X-Real-IP ""', 'X-Forwarded-For ""']
+      : ['X-Real-IP $remote_addr', 'X-Forwarded-For $proxy_add_x_forwarded_for']
+    lines.push(
+      '',
+      `# ${service.name}`,
+      'server {',
+      '    listen 80;',
+      `    server_name ${hostnames(service).join(' ')};`,
+      '    client_max_body_size 0;',
+      '',
+      '    location / {',
+      `        proxy_pass ${service.origin};`,
+      '        proxy_http_version 1.1;',
+      '        proxy_set_header Host $host;',
+      ...forwarded.map((header) => `        proxy_set_header ${header};`),
+      '        proxy_set_header X-Forwarded-Proto $scheme;',
+      '        proxy_set_header Upgrade $http_upgrade;',
+      '        proxy_set_header Connection $connection_upgrade;',
+      '        proxy_buffering off;',
+      '        proxy_read_timeout 3600s;',
+      '    }',
+      '}',
+    )
+  }
+
+  return `${lines.join('\n')}\n`
+}
+
 // ---------------------------------------------------------------- output
 
 console.log(`${mode === 'plan' ? 'plan' : 'apply'}: ${ingress.length - 1} hostnames on ${inventory.site.apex}`)
@@ -101,6 +168,20 @@ for (const entry of ingress) {
     .filter(Boolean)
     .join(' ')
   console.log(`  ${entry.hostname.padEnd(34)} → ${entry.service}${notes ? `  (${notes})` : ''}`)
+}
+
+if (tailnetServices.length) {
+  console.log(`\n  tailnet-only on ${inventory.site.tailnetIngress ?? '?'} (DNS only, no Cloudflare):`)
+  for (const service of tailnetServices) {
+    console.log(`  ${hostnames(service).join(' ').padEnd(34)} → ${service.origin}`)
+  }
+}
+if (directServices.length) {
+  console.log('\n  direct to the machine, all ports (DNS only, no Cloudflare):')
+  for (const service of directServices) {
+    const machine = inventory.machines.find((entry) => entry.id === service.machine)!
+    console.log(`  ${hostnames(service).join(' ').padEnd(34)} → ${machine.addresses?.tailnet}`)
+  }
 }
 
 if (mode === 'plan') {
@@ -181,4 +262,44 @@ for (const entry of ingress) {
 }
 
 console.log(`\n  dns: ${created} created, ${updated} updated, target ${target}`)
+
+// 3. tailnet-gated hostnames. DNS-only A records: Cloudflare never sees them.
+interface AddressRecord {
+  hostname: string
+  target: string
+  note: string
+}
+const addressRecords: AddressRecord[] = []
+for (const service of tailnetServices) {
+  for (const hostname of hostnames(service)) {
+    addressRecords.push({ hostname, target: inventory.site.tailnetIngress!, note: 'tailnet proxy' })
+  }
+}
+for (const service of directServices) {
+  const machine = inventory.machines.find((entry) => entry.id === service.machine)!
+  for (const hostname of hostnames(service)) {
+    addressRecords.push({ hostname, target: machine.addresses!.tailnet!, note: `${machine.name} direct` })
+  }
+}
+
+let moved = 0
+for (const { hostname, target, note } of addressRecords) {
+  const existing = records.find((record) => record.name === hostname)
+  if (existing && existing.type === 'A' && existing.content === target && !existing.proxied) continue
+  if (existing) {
+    const deleted = await cf(['dns', 'records', 'delete', existing.id, '--zone', zone, '--force'])
+    if (deleted.code !== 0) die(`deleting ${hostname} failed: ${deleted.stderr.trim() || deleted.stdout.trim()}`)
+  }
+  const body = JSON.stringify({ type: 'A', name: hostname, content: target, proxied: false, ttl: 60 })
+  const result = await cf(['dns', 'records', 'create', '--zone', zone, '--body', body])
+  if (result.code !== 0) die(`creating ${hostname} failed: ${result.stderr.trim() || result.stdout.trim()}`)
+  moved++
+  console.log(`  ${existing ? 'moved' : 'created'} ${hostname} → ${target}  (${note}, DNS only)`)
+}
+console.log(`  tailnet dns: ${moved} changed`)
+
+const confPath = join(ROOT, 'tunnel', '.generated', 'tailnet-ingress.nginx.conf')
+mkdirSync(join(ROOT, 'tunnel', '.generated'), { recursive: true })
+writeFileSync(confPath, tailnetIngressConf())
+console.log(`  wrote ${confPath}`)
 process.exit(0)
