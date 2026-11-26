@@ -174,6 +174,7 @@ function parseService(raw: unknown, index: number): Service {
     name: asString(s.name, `${path}.name`)!,
     description: asString(s.description, `${path}.description`, true),
     category: asString(s.category, `${path}.category`)!,
+    hidden: s.hidden === true ? true : undefined,
     machine: asString(s.machine, `${path}.machine`)!,
     icon: asString(s.icon, `${path}.icon`, true),
     origin: asString(s.origin, `${path}.origin`, true),

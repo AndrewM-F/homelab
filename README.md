@@ -234,7 +234,10 @@ lands somewhere valid. The zone's HSTS still does not cover subdomains
 it to `/etc/nginx/sites-available/tailnet-ingress` on `site.tailnetIngress`
 and reload nginx. `aliases` publishes extra hostnames for one service without a
 second dashboard card, and `stripForwardedFor` drops the two client-IP headers
-before an origin that rejects them.
+before an origin that rejects them. `hidden: true` keeps a service in the
+inventory — its DNS, tunnel entry and origin stay — but drops its card from the
+dashboard and skips its probes, so retired services can be parked without
+deleting their configuration.
 
 ### 3. Collector
 

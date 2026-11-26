@@ -71,6 +71,11 @@ export interface Service {
   description?: string
   /** UI grouping, e.g. "Media", "Infrastructure". */
   category: string
+  /**
+   * Keep the service in the inventory (DNS, tunnel, config) but leave its card
+   * off the dashboard. Used to park retired services without deleting them.
+   */
+  hidden?: boolean
   /** `Machine.id` this service runs on. */
   machine: string
   /** Logo key from `src/lib/logos.ts`. Falls back to a monogram. */

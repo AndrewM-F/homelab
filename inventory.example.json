@@ -127,7 +127,8 @@
       "tags": [
         "streaming"
       ],
-      "icon": "jellyfin"
+      "icon": "jellyfin",
+      "hidden": false
     },
     {
       "slug": "remote-media",
