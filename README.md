@@ -61,17 +61,21 @@ runs. Names stay generic on purpose — addresses and VMIDs live only in
 | tunnel | LXC | Tailscale, the tailnet entry point | LXC Containers |
 | uptime | LXC | Uptime Kuma | LXC Containers |
 | secrets | LXC | Vaultwarden | LXC Containers |
-| gitlab | LXC | GitLab runners: Linux testing and qualification | LXC Containers |
+| gitlab | LXC | GitLab runners: tests, qualification and releases | LXC Containers |
+| circleci | LXC | CircleCI runners: legacy release lane, being retired | LXC Containers |
 
 The runner's own config is versioned at `collector/gitlab-runner.toml` with the
 four runner tokens replaced by placeholders — paste the real ones in from GitLab
 before deploying. Validate with `gitlab-runner lint` before reloading; the
 deployed copy had drifted and carried an invalid top-level `request_concurrency`
 that nothing caught while no copy existed in git.
-| circleci | LXC | CircleCI runners: Linux release builds | LXC Containers |
 
-Both CI containers are unprivileged, run their own Docker daemon, and hold no
-release credentials — the GitLab one tests, the CircleCI one builds and ships.
+The GitLab runners run the whole pipeline now: merge request validation and the
+merge train, the nightly fleet qualification, npm publishing over OIDC, and the
+desktop release lane for Adea and Cortana in containers, with the macOS and
+Windows runners taking the jobs that need those platforms. The CircleCI container
+is the last of the old lane and is removed once a release tag has built on
+GitLab end to end.
 
 ## Layout
 
