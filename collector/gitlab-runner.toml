@@ -11,9 +11,9 @@
 # log. Everything else in this file is static.
 #
 # The per-runner `limit`s are deliberately NOT the constraint: each is set to what
-# that tier alone could fill (cores / per-slot CPU, memory / per-slot GiB), so any one
-# tier can use the whole host when it is the only one with work. `concurrent` above
-# them is the single governor.
+# that tier alone could fill (cores / per-slot CPU, memory / per-slot GiB) capped at
+# `concurrent`, so any one tier can use the whole host when it is the only one with
+# work. `concurrent` above them is the single governor.
 #
 # Why it lives in git: the deployed config had drifted from every copy of it, and
 # carried `request_concurrency` at the top level, which is not a valid key there.
@@ -32,9 +32,15 @@
 # Managed by the homelab CI migration. One pool per line of work, all on the
 # same native x86-64 Docker daemon so image layers and volumes are shared.
 #
-# The pools add up to the host exactly: 0.5x2 + 1x1 + 2x2 + 3x2 = 12 CPUs and
-# 2+2+8+12 = 24 GiB, and `concurrent` equals their sum. A job's slot is a hard
-# cgroup cap, so that sum is the host's ceiling, not an oversubscription.
+# A job's slot is a hard cgroup cap: 0.5, 1, 2 or 3 CPUs and 1, 2, 4 or 6 GiB, which
+# is the host's 12 CPUs and 24 GiB split by work type. `concurrent` is NOT their sum.
+# It is the number of jobs the queue may run at once, and it is 16: the host's 12
+# cores plus a third, because these jobs spend much of their time waiting rather than
+# computing (control-plane:unit measured 0.55 of its 2 cores). It used to be 24, sized
+# for a tiny-only wave, and that was the wrong unit: `concurrent` counts jobs, not
+# cores, so 16 medium jobs demand 32 CPUs. At 24 the box sat at PSI 68% and the
+# governor sawtoothed 16 -> 10 -> 16 without ever leaving 90% utilisation. ci-admission
+# only lowers this value under measured memory or CPU pressure; 16 is its ceiling.
 #
 # /srv/mise and /srv/builds are real host paths. A bare "/mise" is an anonymous
 # volume: every job would start with an empty tool cache and an empty checkout,
@@ -53,7 +59,7 @@
 #
 # shm_size is a count of bytes, and it is /dev/shm for a Chromium in the job.
 # The 64 MiB default is far below what Playwright needs.
-concurrent = 12
+concurrent = 16
 # request_concurrency is a per-runner key, not a top-level one. Set here it was
 # rejected by `gitlab-runner lint` as an unknown key and silently ignored; each
 # [[runners]] block below carries its own.
@@ -70,7 +76,7 @@ log_level = "info"
   token = "<RUNNER_TOKEN_FROM_GITLAB>"
   executor = "docker"
   environment = ["ADEA_RUNNER_PLATFORM=linux/amd64"]
-  limit = 24
+  limit = 16
   request_concurrency = 4
   output_limit = 8192
   [runners.docker]
