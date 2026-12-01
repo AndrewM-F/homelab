@@ -242,16 +242,25 @@ if (push) {
 
 if (installTarget) {
   console.log(`      installing collector on ${installTarget}`)
-  const code = await Bun.spawn(
-    [
-      'ssh',
-      installTarget,
-      'install -m 0755 /dev/stdin /usr/local/sbin/homelab-collector.py && ' +
-        'install -m 0644 /dev/null /etc/homelab-collector.json',
-    ],
-    { stdin: Bun.file(join(ROOT, 'collector', 'homelab-collector.py')), stdout: 'inherit', stderr: 'inherit' },
-  ).exited
-  if (code !== 0) die('collector install failed')
+  // Both files, in two calls: ssh reads one stream, and the config used to be *truncated* here with
+  // /dev/null and never written, which left the collector crash-looping on invalid JSON. The
+  // restart at the end is what makes the new configuration take effect.
+  const install = async (source: string, destination: string, mode: string, reason: string) => {
+    const code = await Bun.spawn(['ssh', installTarget, `install -m ${mode} /dev/stdin ${destination}`], {
+      stdin: Bun.file(join(ROOT, source)),
+      stdout: 'inherit',
+      stderr: 'inherit',
+    }).exited
+    if (code !== 0) die(reason)
+  }
+  await install('collector/homelab-collector.py', '/usr/local/sbin/homelab-collector.py', '0755', 'collector install failed')
+  await install('collector/config.json', '/etc/homelab-collector.json', '0644', 'collector config install failed')
+  const restarted = await Bun.spawn(['ssh', installTarget, 'systemctl restart homelab-collector'], {
+    stdout: 'inherit',
+    stderr: 'inherit',
+  }).exited
+  if (restarted !== 0) die('collector restart failed')
+  console.log('        collector installed and restarted')
 }
 
 process.exit(0)
