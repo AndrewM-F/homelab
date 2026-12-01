@@ -11,8 +11,9 @@ exactly where they should wait.
 Two layers:
 
   * Per-runner `limit` is NOT the constraint. Each is set to what that tier alone
-    could fill, so any single tier can use the whole host when it is the only one
-    with work. That is 24/12/6/4 for tiny/small/medium/medium+.
+    could fill, so any single tier can use the whole container when it is the only one
+    with work. That is 32/16/8/5 for tiny/small/medium/medium+ on 16 cores, capped by
+    `concurrent` (16).
   * `concurrent` is the single governor, and this script moves it.
 
 Why utilisation: the question is "is the compute there and sitting idle". Aggregate
@@ -56,7 +57,9 @@ MEM_STAT = os.environ.get("MEM_STAT", "/sys/fs/cgroup/memory.stat")
 CPU_STAT = os.environ.get("CPU_STAT", "/sys/fs/cgroup/cpu.stat")
 CPU_PRESSURE = os.environ.get("CPU_PRESSURE", "/sys/fs/cgroup/cpu.pressure")
 
-CORES = float(os.environ.get("CORES", "12"))
+# The container's cores: `pct config <vmid> | grep cores`. Utilisation is measured against this, so
+# a value below the real core count reports more than 100% and sheds when the box is not saturated.
+CORES = float(os.environ.get("CORES", "16"))
 # The most jobs the queue may run at once: the host's cores plus a third, because these jobs wait
 # more than they compute (control-plane:unit measured 0.55 of its 2 cores). It is a job count, not
 # a core budget, so it is not cores / smallest slot (12 / 0.5 = 24): 16 medium jobs already demand

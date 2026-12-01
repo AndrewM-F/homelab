@@ -33,10 +33,15 @@
 # same native x86-64 Docker daemon so image layers and volumes are shared.
 #
 # A job's slot is a hard cgroup cap: 0.5, 1, 2 or 3 CPUs and 1, 2, 4 or 6 GiB, which
-# is the host's 12 CPUs and 24 GiB split by work type. `concurrent` is NOT their sum.
-# It is the number of jobs the queue may run at once, and it is 16: the host's 12
-# cores plus a third, because these jobs spend much of their time waiting rather than
-# computing (control-plane:unit measured 0.55 of its 2 cores). It used to be 24, sized
+# is the container's 16 CPUs and 24 GiB split by work type.
+#
+# The container has 16 cores (`pct set <vmid> --cores 16`; a cpuset change needs a
+# container restart) while the host has 32 threads. Raising this to 16 is what the
+# queue ceiling was sized for: ci-admission reads CORES=16, so its utilisation is a
+# fraction of the cores that actually exist. `concurrent` is NOT their sum.
+# It is the number of jobs the queue may run at once, and it is 16: one job per core,
+# because these jobs spend much of their time waiting rather than computing
+# (control-plane:unit measured 0.55 of its 2 cores). It used to be 24, sized
 # for a tiny-only wave, and that was the wrong unit: `concurrent` counts jobs, not
 # cores, so 16 medium jobs demand 32 CPUs. At 24 the box sat at PSI 68% and the
 # governor sawtoothed 16 -> 10 -> 16 without ever leaving 90% utilisation. ci-admission
@@ -96,7 +101,7 @@ log_level = "info"
   token = "<RUNNER_TOKEN_FROM_GITLAB>"
   executor = "docker"
   environment = ["ADEA_RUNNER_PLATFORM=linux/amd64"]
-  limit = 12
+  limit = 16
   request_concurrency = 4
   output_limit = 8192
   [runners.docker]
@@ -116,7 +121,7 @@ log_level = "info"
   token = "<RUNNER_TOKEN_FROM_GITLAB>"
   executor = "docker"
   environment = ["ADEA_RUNNER_PLATFORM=linux/amd64"]
-  limit = 6
+  limit = 8
   request_concurrency = 3
   output_limit = 8192
   [runners.docker]
@@ -136,7 +141,7 @@ log_level = "info"
   token = "<RUNNER_TOKEN_FROM_GITLAB>"
   executor = "docker"
   environment = ["ADEA_RUNNER_PLATFORM=linux/amd64"]
-  limit = 4
+  limit = 5
   request_concurrency = 2
   output_limit = 8192
   [runners.docker]
