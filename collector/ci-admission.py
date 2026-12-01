@@ -57,8 +57,12 @@ CPU_STAT = os.environ.get("CPU_STAT", "/sys/fs/cgroup/cpu.stat")
 CPU_PRESSURE = os.environ.get("CPU_PRESSURE", "/sys/fs/cgroup/cpu.pressure")
 
 CORES = float(os.environ.get("CORES", "12"))
-# Enough slots for a tiny-only period to fill every core (12 / 0.5).
-MAX_SLOTS = int(os.environ.get("MAX_SLOTS", "24"))
+# The most jobs the queue may run at once: the host's cores plus a third, because these jobs wait
+# more than they compute (control-plane:unit measured 0.55 of its 2 cores). It is a job count, not
+# a core budget, so it is not cores / smallest slot (12 / 0.5 = 24): 16 medium jobs already demand
+# 32 CPUs, and at 24 the box sat at PSI 68% while this script sawtoothed 16 -> 10 -> 16 without ever
+# leaving 90% utilisation. The governor lowers this under pressure and raises it back to here.
+MAX_SLOTS = int(os.environ.get("MAX_SLOTS", "16"))
 MIN_SLOTS = int(os.environ.get("MIN_SLOTS", "4"))
 LOW_UTIL = float(os.environ.get("LOW_UTIL", "55"))
 HIGH_UTIL = float(os.environ.get("HIGH_UTIL", "90"))
@@ -212,8 +216,12 @@ def main() -> int:
         f"concurrent={cur} -> {target} ({why})"
     )
 
+    # The cooldown paces the climb only. Retreating is the safety action: holding a shed for two
+    # minutes left the box at 99% utilisation and PSI 69% until the next tick, which is the one
+    # moment the governor exists to prevent. Lowering therefore applies immediately.
+    lowering = target < cur
     cooled = (now - state.get("changed_at", 0)) >= COOLDOWN_SECONDS
-    if target != cur and not cooled:
+    if target != cur and not cooled and not lowering:
         print(f"  cooldown {COOLDOWN_SECONDS}s not elapsed: holding at {cur}")
         target = cur
 
