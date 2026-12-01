@@ -1,322 +1,262 @@
-#!/bin/bash
-# Keep the CI caches bounded without ever letting the disk fill, and without
-# ever disturbing a job that is still running.
-#
-# A budget, not a watermark. The watermark version did nothing below 90% and then
-# reclaimed with `docker volume prune -af`, which drops every unused volume at
-# once: the cache was either cold, or the disk was nearly full, and never both
-# warm and roomy. This keeps the whole disk under a fixed budget at all times and
-# evicts the coldest entry first, so the steady state is a warm cache with free
-# space left over.
-#
-# The budget has to be ABOVE what the runner legitimately keeps, or the script
-# escalates forever and the Docker prunes run on every tick. That is not a
-# theoretical concern: at TARGET 22 on a 48 GB disk, 132 of the 132 runs in a day
-# went past "within budget", because /srv/mise alone is 13 GB of warm tool cache,
-# the checkouts are 6.5 GB and the OS is 4.8 GB -- 24 GB before a single image.
-# The numbers below are measured from this host's own journal (730 samples over
-# 24 h, 2026-11-25/26):
-#
-#   warm steady state        33-35 GB
-#   observed peak            40 GB   (85% of the then-48 GB disk)
-#   samples above 38 GB      2.3%    -> a 44 GB trigger acts on far fewer still
-#   samples above 34 GB      29%     -> a 34 GB trigger would act on one tick in three
-#
-# 38 is therefore the smallest budget that lets the common path be "one log line
-# and an exit". The disk is 64 GB, and above the natural footprint the trigger is
-# set by how much room the worst burst needs, not by the disk's total size:
-#
-#   natural footprint   33-35 GB  -> the budget must sit above this, or it never
-#                                    stops reclaiming and the cache never settles
-#   worst burst seen    +9 GB     (a newly provisioned runner pool -- ~5 GB of
-#                                  first-time checkouts plus tool caches, and zero
-#                                  image pulls in that window)
-#   emergency threshold 90% = 57 GB
-#
-# So the trigger sits above 35 GB and low enough that trigger + burst stays clear
-# of 57 GB. 44 GB: 19 GB free at rest, and the worst burst still leaves ~10 GB. At
-# 48 GB the burst would land on 57 GB and trip the emergency path -- the one path
-# allowed to drop images out from under a job.
-#
-# Order: job temp folders (always), then the checkouts on the builds volume, then
-# cold Docker volumes, then images and the build cache, then (only past the hard
-# budget) tagged images no container references. The percentage threshold remains
-# as the last-resort guard.
-#
-# One invariant makes this safe to reason about:
-#
-#   No Docker write is ever issued while a job container exists.
-#
-# Every line below that deletes something either checks that invariant, or only
-# touches an entry that provably cannot be in use. Each rule cost a real failure:
-#
-#   * `docker container prune -f` with no age filter deletes the runner's stopped
-#     `<job>...-predefined` helper container in the instant the executor starts or
-#     removes it, and the job dies with "container is marked for removal and
-#     cannot be started" / failure_reason=runner_system_failure. Every one of the
-#     8 such failures on 2026-11-26 landed 0.06-0.29 s after this timer fired. Now
-#     it runs only with no job container in flight, and carries `until=1h` anyway
-#     so that a mis-counted job still cannot be selected.
-#   * Image and builder pruning race a job's own pull and leave the containerd
-#     content store reporting "parent snapshot does not exist" (3 occurrences).
-#     Idle-only.
-#   * A `.git` nested inside another working tree is a fixture repo committed in
-#     the tree, not a checkout. Treating it as one deleted part of a live job.
-#   * Job temp folders were aged on the folder's own mtime, which a job writing
-#     deeper never updates. Age on the newest content instead.
-#   * `until=30*24h` is not a duration: Docker rejected it with
-#     `invalid seconds "30*24h"` on every single run, so every stale image stayed.
-#     The value is computed to hours instead.
+#!/usr/bin/python3
+"""Bound disposable CI checkout storage; never mutate the Docker image store."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import uuid
 
-set -u
+GIB = 1024 ** 3
+BUILDS = Path('/srv/builds')
+TMPFS = Path('/srv/tmpfs')
+QUARANTINE = '.ci-checkout-cleanup'
+# A full qualification exhausted the filesystem when it started with ~16 GiB
+# free; even successful runs used >12 GiB. Collect between runs, not at the
+# point a build has already exhausted the filesystem.
+# 128 GiB rootfs. The warm test cache + Docker images settle around 51 GiB;
+# a desktop release build can add >12 GiB. Start collecting at 40 GiB free and
+# stop at 48 GiB so the next build has room. This guard only removes cold
+# duplicate checkouts, not Docker images, so it needs more headroom than a
+# Docker-pruning guard would.
+TRIGGER = 40 * GIB
+TARGET = 48 * GIB
+MIN_CHECKOUT_AGE = 45 * 60
+QUIET_SECONDS = 90
+MAX_CHECKOUTS = 6
+EVENTS = r'Checking for jobs.*received|Added job to processing list|Removed job from processing list'
+JOB_CONTAINER = re.compile(r'^runner-.*-(?:build|predefined|helper|service(?:-\d+)?)$')
 
-FS=/
-BUILDS=${BUILDS_DIR:-/srv/builds}
-# Start reclaiming above this, and stop as soon as we are back under it.
-TARGET_USED_GB=${TARGET_USED_GB:-44}
-# Past this, tagged images and the build cache go too, still cold-first.
-HARD_USED_GB=${HARD_USED_GB:-52}
-# An emergency reclaims below the budget, so it buys a quiet period instead of
-# firing again on the next tick.
-EMERGENCY_MARGIN_GB=${EMERGENCY_MARGIN_GB:-4}
-# Never finish below this much free, whatever the budget says.
-FLOOR_FREE_GB=${FLOOR_FREE_GB:-8}
-EMERGENCY=${EMERGENCY:-90}
-# A container younger than this belongs to a job that may still be running, so it
-# is never a prune candidate. Every job on this host finishes inside ~3 minutes.
-CONTAINER_GRACE=${CONTAINER_GRACE:-1h}
 
-# Age floors, so an entry a suite reuses tomorrow is not dropped today just
-# because a large checkout happens to be older than it.
-STALE_DAYS=${STALE_DAYS:-30}      # tagged images: only this old, and only past the hard budget
-CHECKOUT_DAYS=${CHECKOUT_DAYS:-7}
-CACHE_DAYS=${CACHE_DAYS:-14}
-JOB_TMP_MINUTES=${JOB_TMP_MINUTES:-1440}
-# Job temp folders a job put on the tmpfs instead of the builds volume
-# (ADEA_TMPFS_TMPDIR=1). These are RAM, and base.yml's after_script only removes the
-# builds-volume copy, so nothing else ever cleans them.
-#
-# 120 minutes, not the 60-minute job timeout alone: every job times out inside an
-# hour, so two hours cannot reach a live job, and the floor is what sets how much
-# piles up. The worst case is every medium job claiming a folder and none cleaning
-# up inline -- 1078 per 6 h at the 2.5 MB a job has been measured at:
-#
-#   360m floor   up to 2695 MB steady state   44% of the 6 GiB cap
-#   120m floor   up to  898 MB steady state   15% of the 6 GiB cap
-#
-# The cap turns a mistake into one job's ENOSPC rather than the runner's OOM, but
-# 44% of it sitting there for housekeeping is not something to leave to chance.
-TMPFS_DIR=${TMPFS_DIR:-/srv/tmpfs}
-TMPFS_TMP_MINUTES=${TMPFS_TMP_MINUTES:-120}
+def free_bytes():
+    fs = os.statvfs(BUILDS)
+    return fs.f_bavail * fs.f_frsize
 
-DRY=${DRY_RUN:-0}
-run() {
-  if [ "$DRY" = 1 ]; then echo "  would: $*"; else "$@" 2>&1 | tail -1 | sed 's/^/  /'; fi
-}
 
-used_gb()  { df -B1G --output=used "$FS" | tail -1 | tr -dc '0-9'; }
-free_gb()  { df -B1G --output=avail "$FS" | tail -1 | tr -dc '0-9'; }
-total_gb() { df -B1G --output=size "$FS" | tail -1 | tr -dc '0-9'; }
-pct()      { df --output=pcent "$FS" | tail -1 | tr -dc '0-9'; }
-jobs()     { docker ps --format '{{.Names}}' 2>/dev/null | grep -cE -- '-build$|-predefined$'; }
-over_budget() { [ "$(used_gb)" -gt "$TARGET_USED_GB" ] || [ "$(free_gb)" -lt "$FLOOR_FREE_GB" ]; }
-# Keep reclaiming while the disk is above <limit> GB used.
-above() { [ "$(used_gb)" -gt "$1" ]; }
+def output(argv, timeout=5):
+    return subprocess.check_output(argv, text=True, stderr=subprocess.DEVNULL, timeout=timeout)
 
-# The only container prune this script is allowed to run, and only when the box
-# is otherwise idle. Both halves matter: the idle check keeps it away from a job
-# that is mid-phase, the age filter keeps it away from a job we failed to count.
-# Do not "simplify" either one back.
-prune_containers() {
-  local busy
-  busy=$(jobs)
-  if [ "$busy" -gt 0 ]; then
-    echo "  ${busy} job container(s) in flight: containers left alone"
-    return 0
-  fi
-  run docker container prune -f --filter "until=${CONTAINER_GRACE}"
-}
 
-# Images and the builder cache race a job's image pull, so they only move when the
-# runner is idle.
-prune_images_if_idle() {
-  local busy
-  busy=$(jobs)
-  if [ "$busy" -gt 0 ]; then
-    echo "  ${busy} job container(s) in flight: images and build cache left alone"
-    return 0
-  fi
-  run docker image prune -f
-  run docker builder prune -f
-}
+def idle():
+    """Fail closed. Runner admission covers the phase before a job has a container."""
+    try:
+        pid = output(['systemctl', 'show', '-p', 'MainPID', '--value', 'gitlab-runner.service']).strip()
+        if not pid.isdecimal() or int(pid) <= 0:
+            return False
+        running = output(['docker', 'ps', '--format', '{{.Names}}'])
+        if any(JOB_CONTAINER.fullmatch(name) for name in running.splitlines()):
+            return False
+        raw = output(['journalctl', '-u', 'gitlab-runner.service', f'_PID={pid}',
+                      '--grep=' + EVENTS, '-n', '1', '-o', 'json', '--no-pager']).strip()
+        event = json.loads(raw)
+        message = event.get('MESSAGE', '')
+        if isinstance(message, list) and all(type(byte) is int for byte in message):
+            message = bytes(message).decode('utf-8', errors='strict')
+        if not isinstance(message, str):
+            return False
+        message = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', message)
+        if 'Removed job from processing list' not in message or not re.search(r'\bbuilds=0\b', message):
+            return False
+        since = time.time() - int(event['__REALTIME_TIMESTAMP']) / 1_000_000
+        return since >= QUIET_SECONDS
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        return False
 
-# A job that replaces after_script never removes its own temp folder, and base.yml
-# names it by job id, so nothing ever reuses it. This is garbage whatever the disk
-# says, so it is collected first and unconditionally. Two places hold such folders:
-# the builds volume (base.yml removes it in after_script unless a job overrides it)
-# and the tmpfs, which after_script never removes at all.
-prune_one_tmp_dir() {   # $1 = dir, $2 = quiet minutes
-  [ -d "$1" ] || return 0
-  local stale=() d
-  for d in "$1"/*/; do
-    [ -d "$d" ] || continue
-    # Age on the newest content, never on the folder's own mtime: a job writing
-    # into a subdirectory leaves the top-level mtime untouched and old.
-    [ -n "$(find "$d" -newermt "-$2 minutes" -print -quit 2>/dev/null)" ] && continue
-    stale+=("$d")
-  done
-  [ "${#stale[@]}" -gt 0 ] || return 0
-  if [ "$DRY" = 1 ]; then
-    echo "  would: remove ${#stale[@]} job temp folder(s) under $1 (quiet $2m+)"
-  else
-    rm -rf "${stale[@]}"
-    echo "  job temp folders under $1 quiet ${2}m+: ${#stale[@]}"
-  fi
-}
 
-prune_job_temp() {
-  prune_one_tmp_dir "$BUILDS/.tmp" "$JOB_TMP_MINUTES"
-  prune_one_tmp_dir "$TMPFS_DIR" "$TMPFS_TMP_MINUTES"
-}
+def directory(path):
+    try:
+        return stat.S_ISDIR(path.lstat().st_mode)
+    except OSError:
+        return False
 
-# A checkout root is the working tree the runner clones. A .git deeper inside one
-# (a fixture repo committed in the tree) is not: its files are older than the
-# outer tree it lives in, so it would look stale and be deleted out of a live job.
-is_checkout_root() {
-  local parent
-  parent=$(dirname "$1")
-  while [ "$parent" != "$BUILDS" ] && [ "$parent" != "/" ] && [ -n "$parent" ]; do
-    [ -e "$parent/.git" ] && return 1
-    parent=$(dirname "$parent")
-  done
-  return 0
-}
 
-# The checkouts on the builds volume. /srv/builds is a real host path, so it
-# accumulates where the anonymous volume it replaced did not: one working tree per
-# runner token, per project. None of it is a Docker volume, so the volume loop
-# below never sees it. A checkout a job is using has files modified seconds ago,
-# so a tree untouched for the whole window is safe to drop; the next job clones it.
-#
-# The tree is $BUILDS/<runner token>/<slot>/<group>/<project>, and the number of
-# group levels depends on the namespace, so the working tree is found by the .git
-# it holds rather than at a fixed depth.
-#   $1 = keep going until used <= this many GB (default: the budget)
-prune_checkouts() {
-  [ -d "$BUILDS" ] || return 0
-  local limit=${1:-$TARGET_USED_GB}
-  local removed=0 gitdir d
-  if above "$limit"; then
-    for gitdir in $(find "$BUILDS" -mindepth 4 -maxdepth 9 -type d -name .git \
-        -not -path "$BUILDS/.tmp/*" 2>/dev/null); do
-      d=$(dirname "$gitdir")
-      is_checkout_root "$d" || continue
-      [ -n "$(find "$d" -newermt "-${CHECKOUT_DAYS} days" -print -quit 2>/dev/null)" ] && continue
-      run rm -rf "$d"
-      removed=$((removed + 1))
-      above "$limit" || break
-    done
-    # The group folders the removed checkouts leave empty, never the token or slot
-    # folders a job may be about to use.
-    if [ "$removed" -gt 0 ] && [ "$DRY" != 1 ]; then
-      find "$BUILDS" -mindepth 3 -maxdepth 8 -type d -empty -not -path "$BUILDS/.tmp*" -delete 2>/dev/null || true
-    fi
-  fi
-  echo "  stale checkouts removed: ${removed}"
-}
+def children(path):
+    try:
+        yield from (p for p in path.iterdir() if directory(p))
+    except OSError:
+        return
 
-# Cold Docker volumes, oldest first, re-checking the disk after each one: evicting
-# a volume nothing has mounted cannot disturb a running job, and stopping as soon
-# as the budget is met keeps the warmest entries.
-#   $1 = keep going until used <= this many GB (default: the budget)
-prune_cold_volumes() {
-  local limit=${1:-$TARGET_USED_GB}
-  local live cold v mp window evicted=0
-  live=$(docker ps -a -q 2>/dev/null | xargs -r docker inspect -f '{{range .Mounts}}{{.Name}}{{"\n"}}{{end}}' 2>/dev/null | sort -u)
-  cold=$(mktemp)
-  for v in $(docker volume ls -q); do
-    echo "$live" | grep -qx "$v" && continue
-    mp=$(docker volume inspect -f '{{.Mountpoint}}' "$v" 2>/dev/null) || continue
-    [ -d "$mp" ] || continue
-    # Cache volumes (GitLab's cache: backend) are worth more than a checkout, so
-    # they get a longer window before they are even candidates.
-    window=$CHECKOUT_DAYS
-    case "$v" in *-cache-*) window=$CACHE_DAYS ;; esac
-    [ -n "$(find "$mp" -maxdepth 3 -newermt "-${window} days" -print -quit 2>/dev/null)" ] && continue
-    echo "$(stat -c %Y "$mp" 2>/dev/null || echo 0) $v" >> "$cold"
-  done
 
-  if [ -s "$cold" ]; then
-    while above "$limit" && read -r _ v; do
-      run docker volume rm "$v"
-      evicted=$((evicted + 1))
-    done < <(sort -n "$cold")
-  fi
-  rm -f "$cold"
-  echo "cold volumes evicted: ${evicted} -> used=$(used_gb)G free=$(free_gb)G"
-}
+def checkout_stamp(path):
+    try:
+        git = path / '.git'
+        if not directory(git) or not (git / 'HEAD').is_file() or not directory(git / 'objects'):
+            return None
+        return max(p.lstat().st_mtime_ns for p in (path, git, git / 'HEAD', git / 'objects', *((git / 'index',) if (git / 'index').is_file() else ())))
+    except OSError:
+        return None
 
-echo "used=$(used_gb)G free=$(free_gb)G of $(total_gb)G pct=$(pct)% budget=${TARGET_USED_GB}G hard=${HARD_USED_GB}G running_jobs=$(jobs)"
 
-# 1. Emergency: reclaim as much as possible, but take the entries that cannot be
-# in use first, and only fall back to images and the build cache if that was not
-# enough. Reclaiming to the floor rather than to the budget, so one emergency buys
-# real headroom instead of firing again on the next tick.
-if [ "$(pct)" -ge "$EMERGENCY" ]; then
-  emergency_stop=$(( TARGET_USED_GB - EMERGENCY_MARGIN_GB ))
-  floor_stop=$(( $(total_gb) - 2 * FLOOR_FREE_GB ))
-  [ "$floor_stop" -lt "$emergency_stop" ] && emergency_stop=$floor_stop
-  echo "EMERGENCY at $(pct)%: reclaiming to ${emergency_stop}G from unattached entries only"
-  prune_job_temp
-  prune_containers
-  run docker volume prune -af
-  prune_checkouts "$emergency_stop"
-  if above "$emergency_stop"; then
-    echo "EMERGENCY: still at $(used_gb)G, dropping every unused image and the build cache"
-    run docker image prune -af
-    run docker builder prune -af
-  fi
-  echo "usage_after=$(used_gb)G pct=$(pct)%"
-  exit 0
-fi
+def checkout_candidates(root, now_ns):
+    newest = {}
+    candidates = []
 
-prune_job_temp
+    def visit(path, key, depth):
+        if depth > 7:
+            return
+        # A working tree can itself contain Git fixtures. Do not descend into any checkout.
+        marker = path / '.git'
+        if marker.exists() or marker.is_symlink():
+            stamp = checkout_stamp(path)
+            if stamp is not None and len(key) >= 2:
+                newest[key] = max(newest.get(key, (0, path)), (stamp, path))
+                if now_ns - stamp > MIN_CHECKOUT_AGE * 1_000_000_000:
+                    candidates.append((stamp, path, key))
+            return
+        for child in children(path):
+            if not child.name.startswith('.'):
+                visit(child, (*key, child.name), depth + 1)
 
-if ! over_budget; then
-  echo "within budget: nothing else pruned"
-  exit 0
-fi
+    for runner in children(root):
+        if not re.fullmatch(r'[A-Za-z0-9_-]{6,24}', runner.name):
+            continue
+        for slot in children(runner):
+            if slot.name.isdecimal():
+                for group in children(slot):
+                    if group.name == 'adea-ai':
+                        visit(group, (group.name,), 1)
+    return [(stamp, path) for stamp, path, key in sorted(candidates) if newest[key][1] != path]
 
-prune_containers
-prune_checkouts
 
-if ! over_budget; then
-  echo "usage_after=$(used_gb)G pct=$(pct)%"
-  exit 0
-fi
+def largest_first(entries):
+    if not entries:
+        return entries
+    try:
+        raw = output(['ionice', '-c3', 'nice', '-n', '19', 'du', '-sx', '-B1', '--',
+                      *(str(p) for _, p in entries)], timeout=20)
+        sizes = {}
+        for line in raw.splitlines():
+            count, sep, path = line.partition('\t')
+            if sep and count.isdecimal():
+                sizes[Path(path)] = int(count)
+    except (OSError, subprocess.SubprocessError):
+        return entries
+    return sorted(entries, key=lambda entry: (-sizes.get(entry[1], 0), entry[0]))
 
-prune_cold_volumes
 
-if ! over_budget; then
-  echo "usage_after=$(used_gb)G pct=$(pct)%"
-  exit 0
-fi
+def quarantine(root):
+    path = root / QUARANTINE
+    path.mkdir(mode=0o700, exist_ok=True)
+    props = path.lstat()
+    if not stat.S_ISDIR(props.st_mode) or props.st_uid != os.geteuid() or props.st_mode & 0o077:
+        raise RuntimeError('unsafe cleanup quarantine')
+    return path
 
-# 4. Still over: dangling images and the build cache, which a job re-creates, but
-# only with nothing in flight.
-echo "still over budget: dropping dangling images and the build cache"
-prune_images_if_idle
 
-# 5. Past the hard budget, tagged images past the age floor that no container
-# references. A tagged image a job still uses is hot cache even when it is weeks
-# old, so docker's own `unused + older than` filter is the right one.
-if [ "$(used_gb)" -gt "$HARD_USED_GB" ]; then
-  echo "over hard budget: dropping unused tagged images older than ${STALE_DAYS}d"
-  if [ "$(jobs)" -gt 0 ]; then
-    echo "  job container(s) in flight: tagged-image prune left for an idle window"
-  else
-    run docker image prune -af --filter "until=$((STALE_DAYS * 24))h"
-  fi
-fi
+def contains_mount(path):
+    try:
+        for row in Path('/proc/self/mountinfo').read_text().splitlines():
+            raw = row.split()[4]
+            mounted = Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), raw))
+            if mounted.is_relative_to(path):
+                return True
+    except (OSError, IndexError, ValueError):
+        return True
+    return False
 
-echo "usage_after=$(used_gb)G pct=$(pct)%"
+
+def retire(path, dest, unchanged, can_retire):
+    if contains_mount(path) or not can_retire() or not unchanged():
+        return False
+    path.rename(dest)
+    # GitLab can recreate its original path; do not delete that path after a rename.
+    shutil.rmtree(dest)
+    return True
+
+
+def clean_old_job_temp(root, quiet, dry):
+    if not directory(root):
+        return
+    floor = time.time() - quiet
+    removed = 0
+    for path in children(root):
+        if not path.name.isdecimal():
+            continue
+        try:
+            newest = path.lstat().st_mtime
+            # An inaccessible entry is not evidence of old content.
+            def fail(error):
+                raise error
+            for directory_path, dirs, files in os.walk(path, followlinks=False, onerror=fail):
+                for name in dirs + files:
+                    newest = max(newest, (Path(directory_path) / name).lstat().st_mtime)
+                    if newest >= floor:
+                        break
+                if newest >= floor:
+                    break
+            if newest >= floor or contains_mount(path):
+                continue
+            if not idle():
+                return
+            if not dry:
+                shutil.rmtree(path)
+            removed += 1
+        except OSError:
+            continue
+        if removed >= MAX_CHECKOUTS:
+            break
+    if removed:
+        print(f'{"would remove" if dry else "removed"} {removed} aged job temp directories from {root}')
+
+
+def recover_quarantine(root, dry):
+    path = root / QUARANTINE
+    if not directory(path):
+        return
+    dest_root = quarantine(root)
+    for leftover in list(children(dest_root))[:MAX_CHECKOUTS]:
+        if not re.fullmatch('[0-9a-f]{32}', leftover.name) or contains_mount(leftover):
+            continue
+        if not idle():
+            return
+        if not dry:
+            shutil.rmtree(leftover)
+
+
+def main(dry):
+    initial = free_bytes()
+    print(f'available={initial} target={TARGET} trigger={TRIGGER} dry={int(dry)}')
+    if not idle():
+        print('active or recently active GitLab job, or uncertain runner state: cleanup deferred')
+        return
+    # Interrupted retirement may leave disk behind even if no duplicate remains.
+    # Only recover this script's own root-owned quarantine, and only when idle.
+    recover_quarantine(BUILDS, dry)
+    clean_old_job_temp(BUILDS / '.tmp', 24 * 3600, dry)
+    clean_old_job_temp(TMPFS, 2 * 3600, dry)
+    if free_bytes() >= TRIGGER:
+        print('above free-space trigger; checkout cleanup not needed')
+        return
+    if not idle():
+        return
+    entries = largest_first(checkout_candidates(BUILDS, time.time_ns()))
+    print(f'{len(entries)} cold duplicate checkout candidates; keeping newest checkout per repository')
+    if dry:
+        for _, path in entries[:MAX_CHECKOUTS]:
+            print(f'would evict checkout {Path(*path.relative_to(BUILDS).parts[2:])}')
+        return
+    if entries and idle():
+        dest_root = quarantine(BUILDS)
+        for stamp, path in entries[:MAX_CHECKOUTS]:
+            if free_bytes() >= TARGET:
+                break
+            try:
+                if not retire(path, dest_root / uuid.uuid4().hex,
+                              lambda: checkout_stamp(path) == stamp, idle):
+                    print('checkout changed or job admitted; ending cleanup')
+                    break
+                print(f'evicted cold checkout {Path(*path.relative_to(BUILDS).parts[2:])} available={free_bytes()}')
+            except OSError as error:
+                print(f'checkout cleanup stopped safely: {error}', file=sys.stderr)
+                break
+    final = free_bytes()
+    print(f'checkout cleanup finished available={final} change={final - initial} '
+          f'target_shortfall={max(0, TARGET - final)}')
+
+
+if __name__ == '__main__':
+    main(os.environ.get('DRY_RUN') == '1' or '--dry-run' in sys.argv)
