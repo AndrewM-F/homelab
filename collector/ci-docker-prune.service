@@ -1,0 +1,18 @@
+[Unit]
+Description=Prune unused CI Docker objects
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+# Docker's native age filters make this safe while jobs run: only objects older
+# than the filter and not in use by a running container are removed.
+ExecStart=/usr/bin/docker container prune -f --filter until=24h
+ExecStart=/usr/bin/docker image prune -af --filter until=72h
+ExecStart=/usr/bin/docker builder prune -af --filter until=24h
+ExecStart=/usr/bin/docker network prune -f --filter until=24h
+# The runner labels every volume it creates. fleet-pgdata does not carry the
+# label, so the database volume is excluded by construction rather than by name.
+ExecStart=/bin/sh -c 'docker volume ls -qf dangling=true -f label=com.gitlab.gitlab-runner.managed=true | xargs -r docker volume rm'

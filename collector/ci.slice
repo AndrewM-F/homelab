@@ -1,0 +1,12 @@
+[Unit]
+Description=GitLab CI job resource envelope
+
+[Slice]
+# The runner, Docker daemon and journald stay outside this slice. Only job
+# containers are placed here, via cgroup_parent = "ci.slice" in the runner
+# config. MemoryHigh throttles; MemoryMax OOMs inside this envelope instead of
+# taking down the runner. 4 GiB of swap is the cushion for a 24 GiB burst VM.
+MemoryHigh=18G
+MemoryMax=20G
+MemorySwapMax=4G
+TasksMax=16384

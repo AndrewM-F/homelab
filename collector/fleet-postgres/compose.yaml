@@ -1,0 +1,34 @@
+# The CI fleet database. The fleet-pgdata volume is external: create it (or
+# restore the migrated volume) before the first `docker compose up`.
+#
+# Copy this directory to /srv/fleet-postgres on the runner VM and put the
+# password in /srv/fleet-postgres/.env (mode 0600); .env is never committed.
+services:
+  fleet-postgres:
+    image: postgres:18
+    container_name: fleet-postgres
+    restart: unless-stopped
+    # Bind to the default Docker bridge gateway only, so the database is
+    # reachable from job containers through host.docker.internal but not from
+    # the LAN.
+    ports:
+      - "172.17.0.1:55432:5432"
+    environment:
+      POSTGRES_USER: fleet_dispatch
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: fleet_dispatch
+    volumes:
+      - fleet-pgdata:/var/lib/postgresql
+    shm_size: 256mb
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fleet_dispatch -d fleet_dispatch"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  fleet-pgdata:
+    name: fleet-pgdata
+    external: true
