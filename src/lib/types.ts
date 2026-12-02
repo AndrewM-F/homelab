@@ -22,6 +22,12 @@ export interface Addresses {
   lan?: string
 }
 
+/** A footer tag, optionally with its own logo key from `src/lib/logos.ts`. */
+export interface Tag {
+  label: string
+  icon?: string
+}
+
 export interface Machine {
   /** Stable id; referenced by `Service.machine`. */
   id: string
@@ -47,7 +53,7 @@ export interface Machine {
    * place to run ssh from.
    */
   remoteStats?: { ssh: string; jump?: number }
-  tags?: string[]
+  tags?: Tag[]
 }
 
 export type ConnectProtocol = 'rdp' | 'ssh' | 'vnc' | 'smb'
@@ -119,8 +125,10 @@ export interface Service {
     protocol: ConnectProtocol
     address: string
     command?: string
+    /** Short card label; defaults to the protocol, e.g. "CI/CD" for a runner. */
+    label?: string
   }
-  tags?: string[]
+  tags?: Tag[]
 }
 
 export interface Inventory {

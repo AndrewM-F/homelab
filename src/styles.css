@@ -606,6 +606,23 @@ a.machine:hover h3 {
   height: 33px;
 }
 
+.logo-tag {
+  width: 14px;
+  height: 14px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+}
+
+.logo-tag img {
+  width: 12px;
+  height: 12px;
+}
+
+.logo-tag .logo-mono {
+  font-size: 8px;
+}
+
 /* Full-height left rail on service cards; the tile *is* the column. */
 .logo-rail {
   width: 98px;
@@ -808,13 +825,7 @@ a.machine:hover h3 {
     font-size: 22px;
   }
 
-  /* Keep the footer on one line: in the densest grid the GPU/storage chip wins
-     over the machine tags, which repeat what the card header already says. The
-     "up" label is redundant with the status dot, so the value gets its space. */
-  .machine-foot:has(.foot-tag) .machine-tags {
-    display: none;
-  }
-
+  /* The "up" label is redundant with the status dot, so the value gets its space. */
   .machine-foot .inline-stat-label {
     display: none;
   }
@@ -887,7 +898,7 @@ a.machine:hover h3 {
 
 .machine-foot {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -896,6 +907,14 @@ a.machine:hover h3 {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--dim);
+}
+
+.machine-foot-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .inline-stats {
@@ -927,6 +946,35 @@ a.machine:hover h3 {
 }
 
 .inline-stat-value {
+  color: var(--muted);
+}
+
+.tag-list {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--dim);
+  white-space: nowrap;
+  font-size: 10px;
+}
+
+.tag-chip .logo {
+  flex: none;
+}
+
+.tag-label {
   color: var(--muted);
 }
 
@@ -1175,16 +1223,11 @@ a.service:hover h3 {
 }
 
 .service-tags {
-  padding: 0 6px;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.035);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  font-size: 9.5px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  min-width: 0;
 }
 
 .empty {

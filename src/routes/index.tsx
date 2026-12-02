@@ -17,6 +17,7 @@ import { ServiceCard } from '../components/service-card'
 import { bytes, clock, duration, rate } from '../lib/format'
 import { applyStoredGridColumns, readStoredGridColumns } from '../lib/grid-columns'
 import { applyStoredResourceView, readStoredResourceView } from '../lib/resource-view'
+import { tagText } from '../lib/tags'
 import type { GuestStat, HostSample, Inventory, Machine, ProbeResult, StatsResponse } from '../lib/types'
 import { fetchDashboard, fetchStats } from '../server/api'
 
@@ -124,7 +125,7 @@ function Dashboard() {
     const needle = query().trim().toLowerCase()
     if (!needle) return inventory().machines
     return inventory().machines.filter((machine) =>
-      matches([machine.name, machine.role, machine.tags?.join(' ')], needle),
+      matches([machine.name, machine.role, tagText(machine.tags)], needle),
     )
   })
 
@@ -132,7 +133,11 @@ function Dashboard() {
   const computers = createMemo(() => filteredMachines().filter((m) => kindOf(m) !== 'lxc'))
   const containers = createMemo(() => filteredMachines().filter((m) => kindOf(m) === 'lxc'))
 
-  const visibleServices = createMemo(() => inventory().services.filter((service) => !service.hidden))
+  const visibleServices = createMemo(() =>
+    inventory()
+      .services.filter((service) => !service.hidden)
+      .sort((a, b) => a.name.localeCompare(b.name)),
+  )
 
   const filteredServices = createMemo(() => {
     const needle = query().trim().toLowerCase()
@@ -142,7 +147,7 @@ function Dashboard() {
         [
           service.name,
           service.description,
-          service.tags?.join(' '),
+          tagText(service.tags),
           machineName().get(service.machine),
           service.slug,
         ],
