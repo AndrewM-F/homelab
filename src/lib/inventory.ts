@@ -121,6 +121,25 @@ function parseMachine(raw: unknown, index: number): Machine {
   }
 }
 
+const GATES = new Set(['edge', 'tailnet', 'direct'])
+
+function parseGate(value: unknown, path: string): Service['gate'] {
+  const gate = asString(value, path, true)
+  if (!gate) return undefined
+  if (!GATES.has(gate)) fail(path, 'edge, tailnet or direct', gate)
+  return gate as Service['gate']
+}
+
+function parseAliases(value: unknown, path: string): string[] | undefined {
+  const aliases = asStringArray(value, path)
+  if (!aliases) return undefined
+  for (const [i, alias] of aliases.entries()) {
+    if (!SLUG.test(alias)) fail(`${path}[${i}]`, 'a lowercase DNS label', alias)
+    if (RESERVED.has(alias)) fail(`${path}[${i}]`, 'a slug outside the reserved set', alias)
+  }
+  return aliases
+}
+
 function parseService(raw: unknown, index: number): Service {
   const path = `services[${index}]`
   if (typeof raw !== 'object' || raw === null) fail(path, 'an object', raw)
@@ -166,6 +185,9 @@ function parseService(raw: unknown, index: number): Service {
     probeTcp: parseProbeTcp(s.probeTcp, `${path}.probeTcp`),
     path: asString(s.path, `${path}.path`, true),
     url: parseUrl(s.url, `${path}.url`),
+    gate: parseGate(s.gate, `${path}.gate`),
+    aliases: parseAliases(s.aliases, `${path}.aliases`),
+    stripForwardedFor: s.stripForwardedFor === true ? true : undefined,
     addresses: parseAddresses(s.addresses, `${path}.addresses`),
     connect,
     tags: asStringArray(s.tags, `${path}.tags`),
@@ -195,6 +217,7 @@ export function parseInventory(raw: unknown): Inventory {
   const site = doc.site as Record<string, unknown>
   const apex = asString(site.apex, 'site.apex')!
   if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(apex)) fail('site.apex', 'a apex domain', apex)
+  const tailnetIngress = asString(site.tailnetIngress, 'site.tailnetIngress', true)
 
   if (!Array.isArray(doc.machines) || doc.machines.length === 0) {
     fail('machines', 'a non-empty array', doc.machines)
@@ -210,15 +233,28 @@ export function parseInventory(raw: unknown): Inventory {
   if (!Array.isArray(doc.services)) fail('services', 'an array', doc.services)
   const services = doc.services.map(parseService)
 
+  const byId = new Map(machines.map((machine) => [machine.id, machine]))
   const slugs = new Set<string>()
   for (const service of services) {
     if (slugs.has(service.slug)) fail('services', `unique slugs (duplicate "${service.slug}")`, service.slug)
     slugs.add(service.slug)
-    if (!machineIds.has(service.machine)) {
+    for (const alias of service.aliases ?? []) {
+      if (slugs.has(alias)) fail(`services[${service.slug}].aliases`, `unique slugs (duplicate "${alias}")`, alias)
+      slugs.add(alias)
+    }
+    const machine = byId.get(service.machine)
+    if (!machine) {
       fail(`services[${service.slug}].machine`, `a known machine id (got "${service.machine}")`, service.machine)
     }
     if (!service.origin && !service.connect && !service.url) {
       fail(`services[${service.slug}]`, 'an origin, a connect block or a url', service)
+    }
+    if (service.gate === 'tailnet') {
+      if (!tailnetIngress) fail('site.tailnetIngress', 'an address, because a service uses gate "tailnet"', site.tailnetIngress)
+      if (!service.origin) fail(`services[${service.slug}].origin`, 'an origin, because gate is "tailnet"', service.origin)
+    }
+    if (service.gate === 'direct' && !machine?.addresses?.tailnet) {
+      fail(`machines[${service.machine}].addresses.tailnet`, 'an address, because gate is "direct"', machine?.addresses)
     }
   }
 
@@ -227,6 +263,7 @@ export function parseInventory(raw: unknown): Inventory {
       title: asString(site.title, 'site.title')!,
       subtitle: asString(site.subtitle, 'site.subtitle', true),
       apex,
+      tailnetIngress,
     },
     deploy: parseDeploy(doc.deploy),
     machines,
@@ -234,8 +271,14 @@ export function parseInventory(raw: unknown): Inventory {
   }
 }
 
-/** Public URL for a service on the apex domain. */
+/**
+ * Public URL for a service on the apex domain. `direct` services are plain
+ * HTTP because they point at the machine itself (ZimaOS has no TLS listener),
+ * so its port endpoints keep working. The tailnet proxy terminates TLS with a
+ * wildcard certificate, so `tailnet` services are HTTPS like the edge ones.
+ */
 export function publicUrl(inventory: Inventory, service: Service): string {
   const path = service.path ?? ''
-  return `https://${service.slug}.${inventory.site.apex}${path}`
+  const scheme = service.gate === 'direct' ? 'http' : 'https'
+  return `${scheme}://${service.slug}.${inventory.site.apex}${path}`
 }

@@ -52,6 +52,18 @@ export interface Machine {
 
 export type ConnectProtocol = 'rdp' | 'ssh' | 'vnc' | 'smb'
 
+/**
+ * How `<slug>.<apex>` is published.
+ *
+ * - `edge` (default): Cloudflare Tunnel, proxied, gated by Cloudflare Access.
+ * - `tailnet`: DNS-only A record to `site.tailnetIngress`, served by the
+ *   reverse proxy on that host. Never touches Cloudflare; only the tailnet (or
+ *   the LAN) can reach it.
+ * - `direct`: DNS-only A record straight to the machine's tailnet address, so
+ *   every port the machine exposes (`<slug>.<apex>:8282`) works too.
+ */
+export type ServiceGate = 'edge' | 'tailnet' | 'direct'
+
 export interface Service {
   /** Subdomain label: `<slug>.<apex>`. */
   slug: string
@@ -84,6 +96,15 @@ export interface Service {
   path?: string
   /** Absolute URL the card opens, for services that are not served on a subdomain. */
   url?: string
+  /** Publication gate for the subdomain. Defaults to `edge`. */
+  gate?: ServiceGate
+  /** Extra hostnames for the same service; they get DNS but no dashboard card. */
+  aliases?: string[]
+  /**
+   * Drop `X-Forwarded-For` and `X-Real-IP` before the origin. SABnzbd answers
+   * 403 to any request carrying one, including a tailnet address.
+   */
+  stripForwardedFor?: boolean
   /**
    * Explicit `host[:port]` overrides for the copy menu. Normally derived from
    * `origin` and `probeUrl`; set this when a service only listens on one path
@@ -104,6 +125,11 @@ export interface Inventory {
     title: string
     subtitle?: string
     apex: string
+    /**
+     * Tailnet address of the host that reverse-proxies `gate: "tailnet"`
+     * services. Required only when at least one service uses that gate.
+     */
+    tailnetIngress?: string
   }
   /**
    * Installation-specific deployment values. Never sent to the browser; set

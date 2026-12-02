@@ -102,8 +102,25 @@ writeFileSync(DEV_VARS, devVars, 'utf8')
 
 // ------------------------------------------------------ collector config
 
+/**
+ * The UPS name is hardware attached to the collector host, not something the
+ * inventory can know. Keep the operator's previous value rather than dropping
+ * the card on every sync.
+ */
+function previousUps(): { name: string } | undefined {
+  if (!existsSync(COLLECTOR_CONFIG)) return undefined
+  try {
+    const previous = JSON.parse(readFileSync(COLLECTOR_CONFIG, 'utf8')) as { ups?: { name?: string } }
+    return previous.ups?.name ? { name: previous.ups.name } : undefined
+  } catch {
+    return undefined
+  }
+}
+
+const ups = previousUps()
 const collectorConfig = {
   site: { title: inventory.site.title },
+  ...(ups ? { ups } : {}),
   listen: { host: '0.0.0.0', port: 9101 },
   interface: 'vmbr0',
   disks: ['/', '/var/lib/vz'],
@@ -155,11 +172,16 @@ writeFileSync(COLLECTOR_CONFIG, JSON.stringify(collectorConfig, null, 2) + '\n',
 
 // ----------------------------------------------------------------- report
 
-const tunnelHosts = inventory.services.filter((service) => service.origin)
+const tunnelHosts = inventory.services.filter(
+  (service) => service.origin && service.gate !== 'tailnet' && service.gate !== 'direct',
+)
+const tailnetHosts = inventory.services.filter(
+  (service) => service.gate === 'tailnet' || service.gate === 'direct',
+)
 const connectHosts = inventory.services.filter((service) => service.connect)
 
 console.log(`sync: ${inventory.services.length} services across ${inventory.machines.length} machines`)
-console.log(`      ${tunnelHosts.length} tunnel hostnames, ${connectHosts.length} connect pages`)
+console.log(`      ${tunnelHosts.length} tunnel hostnames, ${tailnetHosts.length} tailnet-only, ${connectHosts.length} connect pages`)
 console.log(`      wrote ${DEV_VARS.replace(ROOT + '/', '')}`)
 console.log(`      wrote ${COLLECTOR_CONFIG.replace(ROOT + '/', '')}`)
 for (const warning of warnings) console.warn(`      warn: ${warning}`)
