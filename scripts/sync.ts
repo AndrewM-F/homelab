@@ -54,6 +54,7 @@ try {
 
 const warnings: string[] = []
 for (const service of inventory.services) {
+  if (service.hidden) continue
   if (!service.origin && !service.connect) {
     warnings.push(`${service.slug}: no origin and no connect block — the tunnel will skip it`)
   }
@@ -125,10 +126,10 @@ const collectorConfig = {
   interface: 'vmbr0',
   disks: ['/', '/var/lib/vz'],
   probes: inventory.services
-    .filter((service) => service.probeUrl)
+    .filter((service) => service.probeUrl && !service.hidden)
     .map((service) => ({ slug: service.slug, url: service.probeUrl })),
   probe_exec: inventory.services
-    .filter((service) => service.probeExec)
+    .filter((service) => service.probeExec && !service.hidden)
     .map((service) => ({
       slug: service.slug,
       vmid: service.probeExec!.vmid,
@@ -143,13 +144,13 @@ const collectorConfig = {
       identity: MACHINE_SSH_IDENTITY,
     })),
   tcp_probes: inventory.services
-    .filter((service) => service.probeTcp)
+    .filter((service) => service.probeTcp && !service.hidden)
     .map((service) => ({
       slug: service.slug,
       host: service.probeTcp!.host,
       port: service.probeTcp!.port,
     })),
-  root_connect: inventory.services.find((service) => service.connect)?.slug,
+  root_connect: inventory.services.find((service) => service.connect && !service.hidden)?.slug,
   disk_probes: inventory.machines
     .filter((machine) => machine.diskProbe && machine.vmid !== undefined)
     .map((machine) => ({
@@ -158,7 +159,7 @@ const collectorConfig = {
       path: machine.diskProbe!.path ?? '/',
     })),
   connect: inventory.services
-    .filter((service) => service.connect)
+    .filter((service) => service.connect && !service.hidden)
     .map((service) => ({
       slug: service.slug,
       name: service.name,
@@ -178,7 +179,7 @@ const tunnelHosts = inventory.services.filter(
 const tailnetHosts = inventory.services.filter(
   (service) => service.gate === 'tailnet' || service.gate === 'direct',
 )
-const connectHosts = inventory.services.filter((service) => service.connect)
+const connectHosts = inventory.services.filter((service) => service.connect && !service.hidden)
 
 console.log(`sync: ${inventory.services.length} services across ${inventory.machines.length} machines`)
 console.log(`      ${tunnelHosts.length} tunnel hostnames, ${tailnetHosts.length} tailnet-only, ${connectHosts.length} connect pages`)

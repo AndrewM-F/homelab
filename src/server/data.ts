@@ -118,7 +118,7 @@ function resolveAddresses(service: Service): Addresses | undefined {
  * owner — nothing here is rendered for an anonymous request.
  */
 export function publicInventory(inventory: Inventory): Inventory {
-  const services = inventory.services.map((service) => {
+  const services = inventory.services.filter((service) => !service.hidden).map((service) => {
     const copy: Service = { ...service, addresses: resolveAddresses(service) }
     for (const field of PRIVATE_SERVICE_FIELDS) delete copy[field]
     return copy

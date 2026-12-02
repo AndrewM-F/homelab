@@ -136,6 +136,7 @@ function Dashboard() {
     const needle = query().trim().toLowerCase()
     const groups = new Map<string, Service[]>()
     for (const service of inventory().services) {
+      if (service.hidden) continue
       if (needle) {
         const haystack = [
           service.name,
