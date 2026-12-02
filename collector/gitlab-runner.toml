@@ -35,10 +35,17 @@
 # A job's slot is a hard cgroup cap: 0.5, 1, 2 or 3 CPUs and 1, 2, 4 or 6 GiB, which
 # is the container's 16 CPUs and 24 GiB split by work type.
 #
-# The container has 16 cores (`pct set <vmid> --cores 16`; a cpuset change needs a
-# container restart) while the host has 32 threads. Raising this to 16 is what the
-# queue ceiling was sized for: ci-admission reads CORES=16, so its utilisation is a
-# fraction of the cores that actually exist. `concurrent` is NOT their sum.
+# The container has 16 cores while the host has 32 threads. Two settings, and they are
+# not the same knob: `cores` is the cpuset (16), and `cpulimit` is the CPU quota
+# (16 * 100% = 1600000/100000). Setting only `cores` leaves the old quota in place, and
+# the box then reads exactly that fraction of its cores no matter how much work is
+# queued: with `cores: 16` and `cpulimit: 12` the governor reported util pinned at 75%
+# (12/16) with PSI 50-75% while 12 jobs ran. Both must match:
+#
+#   pct set <vmid> --cores 16 --cpulimit 16
+#
+# `cores` needs a container restart; `cpulimit` takes effect live. ci-admission reads
+# CORES=16, so its utilisation is a fraction of the cores that actually exist. `concurrent` is NOT their sum.
 # It is the number of jobs the queue may run at once, and it is 16: one job per core,
 # because these jobs spend much of their time waiting rather than computing
 # (control-plane:unit measured 0.55 of its 2 cores). It used to be 24, sized
