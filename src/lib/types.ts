@@ -69,8 +69,6 @@ export interface Service {
   slug: string
   name: string
   description?: string
-  /** UI grouping, e.g. "Media", "Infrastructure". */
-  category: string
   /**
    * Keep the service in the inventory (DNS, tunnel, config) but leave its card
    * off the dashboard. Used to park retired services without deleting them.

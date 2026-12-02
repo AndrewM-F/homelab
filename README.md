@@ -62,25 +62,25 @@ runs. Names stay generic on purpose — addresses and VMIDs live only in
 | storage | VM | NAS and media | Machines |
 | windows | VM | Windows build target, native runner | Machines |
 | laptop | device | macOS build target, native runner | Machines |
+| ubuntu-server | VM | GitLab runners: Docker, four tiers, ephemeral job containers | Machines |
 | dns | LXC | Pi-hole | LXC Containers |
 | tunnel | LXC | Tailscale, the tailnet entry point | LXC Containers |
 | uptime | LXC | Uptime Kuma | LXC Containers |
 | secrets | LXC | Vaultwarden | LXC Containers |
-| gitlab | LXC | GitLab runners: tests, qualification and releases | LXC Containers |
-| circleci | LXC | CircleCI runners: legacy release lane, being retired | LXC Containers |
 
 The runner's own config is versioned at `collector/gitlab-runner.toml` with the
 four runner tokens replaced by placeholders — paste the real ones in from GitLab
-before deploying. Validate with `gitlab-runner lint` before reloading; the
-deployed copy had drifted and carried an invalid top-level `request_concurrency`
-that nothing caught while no copy existed in git.
+before deploying. Validate with `gitlab-runner lint` before reloading.
 
-The GitLab runners run the whole pipeline now: merge request validation and the
+The GitLab runners run the whole pipeline: merge request validation and the
 merge train, the nightly fleet qualification, npm publishing over OIDC, and the
 desktop release lane for Adea and Cortana in containers, with the macOS and
-Windows runners taking the jobs that need those platforms. The CircleCI container
-is the last of the old lane and is removed once a release tag has built on
-GitLab end to end.
+Windows runners taking the jobs that need those platforms. The old `gitlab`
+LXC and the CircleCI VMs are gone; the runners now run on an Ubuntu Server VM:
+a native x86-64 Docker daemon, four tagged tiers, and a fresh container for
+every job. The machine cards for the workstations, laptop and on-demand VM
+stay; their service entries are `hidden`, so the Services section stays
+focused on running services while their DNS and tunnel records keep working.
 
 ## Layout
 
@@ -164,7 +164,6 @@ detail has to live in git.
       "slug": "jellyfin",            // becomes jellyfin.<apex>
       "name": "Jellyfin",
       "description": "Media server",
-      "category": "Media",           // grouping in the UI
       "machine": "nas",              // links the card to a machine
       "icon": "jellyfin",            // logo key, see src/lib/logos.ts
       "origin": "http://10.0.0.21:8096",
@@ -236,8 +235,10 @@ and reload nginx. `aliases` publishes extra hostnames for one service without a
 second dashboard card, and `stripForwardedFor` drops the two client-IP headers
 before an origin that rejects them. `hidden: true` keeps a service in the
 inventory — its DNS, tunnel entry and origin stay — but drops its card from the
-dashboard and skips its probes, so retired services can be parked without
-deleting their configuration.
+dashboard and skips its probes, so retired services and machine shortcuts can be
+parked without deleting their configuration. The machine service entries use
+this: the machines still appear in the machine sections, but the Services cards
+stay focused on services that are actually running.
 
 ### 3. Collector
 
