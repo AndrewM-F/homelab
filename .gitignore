@@ -22,3 +22,6 @@ __pycache__/
 
 # Generated tailnet nginx config (contains real addresses)
 tunnel/.generated/
+
+# Crash dumps from anything that dies in the working tree.
+core.*
