@@ -7,8 +7,9 @@
  *
  * Source: the community "dashboard-icons" set
  * (https://github.com/homarr-labs/dashboard-icons), which collects official
- * marks for self-hosted software. Each logo remains the trademark of its
- * project and is used here only to identify it.
+ * marks for self-hosted software. `holyarrs` is taken from the app's own
+ * `/brand/favicon.svg` because the set does not carry it yet. Each logo
+ * remains the trademark of its project and is used here only to identify it.
  *
  * Keys are the `icon` values used in the inventory. A slug with no entry falls
  * back to a monogram, which is the honest outcome for software with no
@@ -20,6 +21,7 @@ import archLinux from '../assets/logos/arch-linux.svg?url'
 import bazarr from '../assets/logos/bazarr.svg?url'
 import circleci from '../assets/logos/circleci.svg?url'
 import gitlab from '../assets/logos/gitlab.svg?url'
+import holyarrs from '../assets/logos/holyarrs.svg?url'
 import jellyfin from '../assets/logos/jellyfin.svg?url'
 import omarchy from '../assets/logos/omarchy.svg?url'
 import piHole from '../assets/logos/pi-hole.svg?url'
@@ -44,6 +46,7 @@ const LOGOS: Record<string, string> = {
   bazarr,
   circleci,
   gitlab,
+  holyarrs,
   jellyfin,
   omarchy,
   'pi-hole': piHole,
