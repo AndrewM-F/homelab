@@ -482,15 +482,14 @@ Deploy it by copying it over `/usr/local/sbin/ci-prune.sh` — editing the runni
 container directly is what let the deployed script drift a version ahead of this
 repository for a day, and the drift reintroduced a bug that was already fixed.
 
-Two numbers carry the design, and both come from the host's own journal. The
-budget is not "how full may the disk get": it is the level the guard pulls the
-cache down to, so it has to sit above the ~35 GB the box naturally keeps or it
-never stops reclaiming — the 22 GB it replaced was below the 24 GB floor of
-`/srv/mise` plus checkouts plus the OS, so every run escalated. `TARGET_USED_GB=44`
-leaves room for the worst burst seen (+9 GB, a newly provisioned runner pool)
-without reaching the 90 % emergency path. The invariants that keep it from
-disturbing a job are documented at the top of the script — read them before
-changing a filter.
+The guard is deliberately **checkout-only**: it removes cold duplicate checkouts
+and aged job temp folders, and never writes to the Docker image store. On the
+128 GB rootfs the warm test cache, checkouts, Docker images and OS settle around
+51 GB, while a desktop release build can add another 12 GB or more. The guard
+starts collecting at **40 GiB free** and stops at **48 GiB free**, leaving room
+for that burst without touching a job container. The thresholds are constants at
+the top of the script; read the idle and quarantine invariants before changing
+them.
 
 `lxc-fstrim.timer` is the other half. A container cannot trim its own rootfs:
 FITRIM needs privileges an unprivileged container does not have, so the
