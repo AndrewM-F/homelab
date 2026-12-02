@@ -3,6 +3,7 @@ import { publicUrl } from '../lib/inventory'
 import type { Inventory, ProbeResult, Service } from '../lib/types'
 import { CardMenu, type MenuItem } from './card-menu'
 import { Logo } from './logo'
+import { TagChip, TagList } from './tags'
 
 interface Props {
   inventory: Inventory
@@ -46,8 +47,15 @@ export function ServiceCard(props: Props): JSX.Element {
     return items
   }
 
-  const trailing = () =>
-    isConnect() ? props.service.connect!.protocol.toUpperCase() : props.service.tags?.join(' · ')
+  const hasTrailing = () => isConnect() || Boolean(props.service.tags?.length)
+
+  const trailing = (): JSX.Element | undefined => {
+    if (isConnect()) {
+      const connect = props.service.connect!
+      return <TagChip tag={{ label: connect.label ?? connect.protocol.toUpperCase() }} />
+    }
+    return props.service.tags?.length ? <TagList tags={props.service.tags} /> : undefined
+  }
 
   const body = (
     <>
@@ -63,8 +71,8 @@ export function ServiceCard(props: Props): JSX.Element {
           <span class={`dot ${state()}`} />
           {props.machineName}
         </span>
-        <Show when={trailing()}>
-          <span class="service-tags">{trailing()}</span>
+        <Show when={hasTrailing()}>
+          <div class="service-tags">{trailing()}</div>
         </Show>
       </footer>
     </>

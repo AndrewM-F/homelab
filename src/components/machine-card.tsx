@@ -7,6 +7,7 @@ import { Gauge } from './gauge'
 import { DiskIcon, GpuIcon } from './icons'
 import { Logo } from './logo'
 import { Inline, Meter } from './meter'
+import { TagList } from './tags'
 
 interface Props {
   machine: Machine
@@ -281,17 +282,17 @@ export function MachineCard(props: Props): JSX.Element {
         </Show>
 
         <footer class="machine-foot">
-          <Inline
-            items={[
-              {
-                label: 'up',
-                value: props.online === false ? 'stopped' : sampled() ? duration(uptime()) : '—',
-              },
-              ...(props.machine.tags?.length
-                ? [{ label: '', value: props.machine.tags.join(' · '), class: 'machine-tags' }]
-                : []),
-            ]}
-          />
+          <div class="machine-foot-left">
+            <Inline
+              items={[
+                {
+                  label: 'up',
+                  value: props.online === false ? 'stopped' : sampled() ? duration(uptime()) : '—',
+                },
+              ]}
+            />
+            <TagList tags={props.machine.tags} />
+          </div>
           <Show when={props.guest?.gpu || props.guest?.diskExtra}>
             <div class="foot-tags">
               <Show when={props.guest?.gpu}>

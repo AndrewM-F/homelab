@@ -61,7 +61,7 @@ runs. Names stay generic on purpose — addresses and VMIDs live only in
 | workstation | VM | daily-driver desktop | Machines |
 | storage | VM | NAS and media | Machines |
 | windows | VM | Windows build target, native runner | Machines |
-| laptop | device | macOS build target, native runner | Machines |
+| laptop | device | macOS + ARM build target, native runner | Machines |
 | ubuntu-server | VM | GitLab runners: Docker, four tiers, ephemeral job containers | Machines |
 | dns | LXC | Pi-hole | LXC Containers |
 | tunnel | LXC | Tailscale, the tailnet entry point | LXC Containers |
@@ -175,14 +175,16 @@ detail has to live in git.
       "originName": "nas.internal",  // SNI override
       "originHost": "pi.hole",       // Host header, for origins that validate it
       "path": "/admin/",             // appended to the public URL
-      "tags": ["streaming"]
+      "tags": ["streaming"]           // string or { label, icon }
     }
   ]
 }
 ```
 
 A service with `connect` instead of `origin` does not get a tunnel — it gets a
-connection page (useful for RDP, SSH, VNC where a browser cannot help).
+connection page (useful for RDP, SSH, VNC where a browser cannot help). A
+`connect` block may also set `label`, for example `"CI/CD"`, which replaces the
+protocol text in the card footer.
 
 ### Presentation
 
@@ -198,6 +200,16 @@ and [selfh.st/icons](https://github.com/selfhst/icons) sets and imported through
 Vite, so they are served from the dashboard's own origin and the page makes no
 third-party requests. Each mark remains the trademark of its project and is
 used only to identify it.
+
+`tags` entries may be plain strings or `{ "label": "docker", "icon": "docker" }`
+objects. Each renders as its own footer chip; known labels get a default mark
+from `src/lib/tags.ts`, and an explicit `icon` overrides it. The tag marks come
+from Simple Icons, plus a Lucide beaker for `testing`. The Services grid is
+sorted by display name.
+
+A machine can carry both `addresses.tailnet` and `addresses.lan`; the card's
+copy menu exposes both. The runner VM uses that to stay reachable over the
+tailnet and the LAN.
 
 Resources draw as half-circle gauges. Any card's **⋯** menu switches every card
 between gauges and the linear meters; the choice is remembered per browser.

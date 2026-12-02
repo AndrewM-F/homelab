@@ -1,4 +1,4 @@
-import type { Addresses, DeployConfig, Inventory, Machine, Service } from './types'
+import type { Addresses, DeployConfig, Inventory, Machine, Service, Tag } from './types'
 
 class ShapeError extends Error {}
 
@@ -20,6 +20,22 @@ function asStringArray(value: unknown, path: string): string[] | undefined {
   if (value === undefined || value === null) return undefined
   if (!Array.isArray(value)) fail(path, 'an array of strings', value)
   return value.map((item, i) => asString(item, `${path}[${i}]`)!)
+}
+
+function parseTags(value: unknown, path: string): Tag[] | undefined {
+  if (value === undefined || value === null) return undefined
+  if (!Array.isArray(value)) fail(path, 'an array of tag strings or objects', value)
+  return value.map((item, i) => {
+    if (typeof item === 'string') return { label: asString(item, `${path}[${i}]`)! }
+    if (typeof item !== 'object' || item === null) {
+      fail(`${path}[${i}]`, 'a tag string or { label, icon } object', item)
+    }
+    const tag = item as Record<string, unknown>
+    return {
+      label: asString(tag.label, `${path}[${i}].label`)!,
+      icon: asString(tag.icon, `${path}[${i}].icon`, true),
+    }
+  })
 }
 
 function asNumber(value: unknown, path: string, optional = false): number | undefined {
@@ -117,7 +133,7 @@ function parseMachine(raw: unknown, index: number): Machine {
     url: parseUrl(m.url, `${path}.url`),
     diskProbe: parseDiskProbe(m.diskProbe, `${path}.diskProbe`),
     remoteStats: parseRemoteStats(m.remoteStats, `${path}.remoteStats`),
-    tags: asStringArray(m.tags, `${path}.tags`),
+    tags: parseTags(m.tags, `${path}.tags`),
   }
 }
 
@@ -166,6 +182,7 @@ function parseService(raw: unknown, index: number): Service {
       protocol: protocol as NonNullable<Service['connect']>['protocol'],
       address: asString(c.address, `${path}.connect.address`)!,
       command: asString(c.command, `${path}.connect.command`, true),
+      label: asString(c.label, `${path}.connect.label`, true),
     }
   }
 
@@ -190,7 +207,7 @@ function parseService(raw: unknown, index: number): Service {
     stripForwardedFor: s.stripForwardedFor === true ? true : undefined,
     addresses: parseAddresses(s.addresses, `${path}.addresses`),
     connect,
-    tags: asStringArray(s.tags, `${path}.tags`),
+    tags: parseTags(s.tags, `${path}.tags`),
   }
 }
 
