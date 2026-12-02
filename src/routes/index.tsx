@@ -17,7 +17,7 @@ import { ServiceCard } from '../components/service-card'
 import { bytes, clock, duration, rate } from '../lib/format'
 import { applyStoredGridColumns, readStoredGridColumns } from '../lib/grid-columns'
 import { applyStoredResourceView, readStoredResourceView } from '../lib/resource-view'
-import type { GuestStat, HostSample, Inventory, Machine, ProbeResult, Service, StatsResponse } from '../lib/types'
+import type { GuestStat, HostSample, Inventory, Machine, ProbeResult, StatsResponse } from '../lib/types'
 import { fetchDashboard, fetchStats } from '../server/api'
 
 const POLL_MS = 10_000
@@ -132,27 +132,23 @@ function Dashboard() {
   const computers = createMemo(() => filteredMachines().filter((m) => kindOf(m) !== 'lxc'))
   const containers = createMemo(() => filteredMachines().filter((m) => kindOf(m) === 'lxc'))
 
-  const filteredGroups = createMemo(() => {
+  const visibleServices = createMemo(() => inventory().services.filter((service) => !service.hidden))
+
+  const filteredServices = createMemo(() => {
     const needle = query().trim().toLowerCase()
-    const groups = new Map<string, Service[]>()
-    for (const service of inventory().services) {
-      if (service.hidden) continue
-      if (needle) {
-        const haystack = [
+    return visibleServices().filter((service) => {
+      if (!needle) return true
+      return matches(
+        [
           service.name,
           service.description,
-          service.category,
           service.tags?.join(' '),
           machineName().get(service.machine),
           service.slug,
-        ]
-        if (!matches(haystack, needle)) continue
-      }
-      const bucket = groups.get(service.category) ?? []
-      bucket.push(service)
-      groups.set(service.category, bucket)
-    }
-    return [...groups.entries()].map(([name, services]) => ({ name, services }))
+        ],
+        needle,
+      )
+    })
   })
 
   const runningCount = createMemo(() => {
@@ -305,7 +301,7 @@ function Dashboard() {
         <Show when={runningCount() !== null}>
           <span class="chip is-quiet">{runningCount()} guests up</span>
         </Show>
-        <span class="chip is-quiet">{inventory().services.length} services</span>
+        <span class="chip is-quiet">{visibleServices().length} services</span>
         <span class="chip is-locked">
           <LockIcon />
           cloudflare access
@@ -372,40 +368,30 @@ function Dashboard() {
             </h2>
             <div class="section-tools">
               <ColumnSwitch section="services" />
-              <span class="section-meta">{inventory().services.length} linked</span>
+              <span class="section-meta">{visibleServices().length} linked</span>
             </div>
           </div>
 
           <Show
-            when={filteredGroups().length > 0}
+            when={filteredServices().length > 0}
             fallback={<p class="empty">Nothing matches “{query()}”.</p>}
           >
-            <For each={filteredGroups()}>
-              {(group) => (
-                <div class="group">
-                  <h3 class="group-label">
-                    <span>{group.name}</span>
-                    <span class="group-count">{group.services.length}</span>
-                  </h3>
-                  <div class="service-grid" data-grid="services">
-                    <For each={group.services}>
-                      {(service) => (
-                        <ServiceCard
-                          inventory={inventory()}
-                          service={service}
-                          machineName={machineName().get(service.machine) ?? service.machine}
-                          probe={probeBySlug().get(service.slug)}
-                          machineOnline={(() => {
-                            const host = machineById().get(service.machine)
-                            return host ? isOnline(host) : undefined
-                          })()}
-                        />
-                      )}
-                    </For>
-                  </div>
-                </div>
-              )}
-            </For>
+            <div class="service-grid" data-grid="services">
+              <For each={filteredServices()}>
+                {(service) => (
+                  <ServiceCard
+                    inventory={inventory()}
+                    service={service}
+                    machineName={machineName().get(service.machine) ?? service.machine}
+                    probe={probeBySlug().get(service.slug)}
+                    machineOnline={(() => {
+                      const host = machineById().get(service.machine)
+                      return host ? isOnline(host) : undefined
+                    })()}
+                  />
+                )}
+              </For>
+            </div>
           </Show>
         </section>
       </main>
