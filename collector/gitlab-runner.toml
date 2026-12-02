@@ -1,81 +1,45 @@
-# Source of truth for /etc/gitlab-runner/config.toml on the gitlab LXC.
+# Deployed GitLab Runner config for the ubuntu-server VM (VMID 104).
 #
-# This file is NOT deployed verbatim: the four `token` values are placeholders
-# here and real runner tokens must be pasted in from GitLab before use. That is
-# the only difference -- everything else is what runs.
+# This file is the source of truth. The four `token` values are placeholders in
+# the tracked copy; the deployed copy holds the real runner authentication
+# tokens and is root-owned, mode 0600. Everything else is what runs.
 #
-# ONE LINE IS MANAGED AT RUNTIME: `concurrent`. ci-admission.sh rewrites it and
-# SIGHUPs the runner when measured memory crosses a threshold, so the value here is
-# the MAXIMUM, not necessarily what is live. Reading `concurrent` off this file while
-# debugging is therefore a mistake -- read it off the box, or read the ci-admission
-# log. Everything else in this file is static.
-#
-# The per-runner `limit`s are deliberately NOT the constraint: each is set to what
-# that tier alone could fill (cores / per-slot CPU, memory / per-slot GiB) capped at
-# `concurrent`, so any one tier can use the whole host when it is the only one with
-# work. `concurrent` above them is the single governor.
-#
-# Why it lives in git: the deployed config had drifted from every copy of it, and
-# carried `request_concurrency` at the top level, which is not a valid key there.
-# `gitlab-runner lint` rejected the whole file over it and the runner silently
-# ignored the setting. Nothing caught either problem because nothing had a copy.
-#
-# Validate any edit before reloading it on the box:
+# Validate before reloading:
 #
 #   gitlab-runner lint --config collector/gitlab-runner.toml
-#   pct exec <gitlab-vmid> -- gitlab-runner lint --config /etc/gitlab-runner/config.toml
+#   ssh root@192.168.4.38 gitlab-runner lint --config /etc/gitlab-runner/config.toml
 #
 # Then reload, which is graceful and does not disturb running jobs:
 #
-#   pct exec <gitlab-vmid> -- systemctl reload gitlab-runner
+#   ssh root@192.168.4.38 systemctl reload gitlab-runner
 #
-# Managed by the homelab CI migration. One pool per line of work, all on the
-# same native x86-64 Docker daemon so image layers and volumes are shared.
+# Design notes
+# ------------
+# One shared Docker daemon. Every job gets a fresh container and the runner
+# removes it afterwards. There is no host-mounted build directory any more: the
+# old /srv/builds bind mount is what accumulated 25 GiB of duplicate checkouts.
+# The only persistent host cache is /srv/mise, the tool cache.
 #
-# A job's slot is a hard cgroup cap: 0.5, 1, 2 or 3 CPUs and 1, 2, 4 or 6 GiB, which
-# is the container's 16 CPUs and 24 GiB split by work type.
+# /srv/tmpfs is replaced by a per-job tmpfs at /tmp/adea-test. It is charged to
+# the job's cgroup instead of the host, is destroyed with the container, and is
+# bounded per job. A job opts in with ADEA_TMPFS_TMPDIR=1.
 #
-# The container has 16 cores while the host has 32 threads. Two settings, and they are
-# not the same knob: `cores` is the cpuset (16), and `cpulimit` is the CPU quota
-# (16 * 100% = 1600000/100000). Setting only `cores` leaves the old quota in place, and
-# the box then reads exactly that fraction of its cores no matter how much work is
-# queued: with `cores: 16` and `cpulimit: 12` the governor reported util pinned at 75%
-# (12/16) with PSI 50-75% while 12 jobs ran. Both must match:
+# `concurrent` is fixed at 16: one job per vCPU. The old ci-admission daemon is
+# gone. Measured peak on this workload was 0.73 GiB/job, so memory is not the
+# binding resource; the ci.slice cgroup below is the backstop that keeps a leak
+# or a runaway job from taking down the runner.
 #
-#   pct set <vmid> --cores 16 --cpulimit 16
+# Job containers are placed under ci.slice (18 GiB high, 20 GiB max, 4 GiB
+# swap). The runner and Docker daemon stay outside that slice.
 #
-# `cores` needs a container restart; `cpulimit` takes effect live. ci-admission reads
-# CORES=16, so its utilisation is a fraction of the cores that actually exist. `concurrent` is NOT their sum.
-# It is the number of jobs the queue may run at once, and it is 16: one job per core,
-# because these jobs spend much of their time waiting rather than computing
-# (control-plane:unit measured 0.55 of its 2 cores). It used to be 24, sized
-# for a tiny-only wave, and that was the wrong unit: `concurrent` counts jobs, not
-# cores, so 16 medium jobs demand 32 CPUs. At 24 the box sat at PSI 68% and the
-# governor sawtoothed 16 -> 10 -> 16 without ever leaving 90% utilisation. ci-admission
-# only lowers this value under measured memory or CPU pressure; 16 is its ceiling.
+# No ci-prune script. ci-docker-prune.timer uses Docker's own --filter until=...
+# twice an hour to remove unused containers, images, build cache, networks and
+# dangling volumes. Running jobs are never touched, and the fleet-postgres data
+# volume is excluded by name.
 #
-# /srv/mise and /srv/builds are real host paths. A bare "/mise" is an anonymous
-# volume: every job would start with an empty tool cache and an empty checkout,
-# so `mise install` re-downloads the toolchain for every job. Keep the two paths
-# absolute and separated by a colon.
-#
-# /srv/tmpfs is a bounded tmpfs (6 GiB, mode 1777) mounted into every job as
-# /tmp/adea-test. A job opts in with ADEA_TMPFS_TMPDIR=1 and puts its TMPDIR there;
-# base.yml guards it with a writable-directory check, so it is a no-op where the
-# path is absent. Without it the opt-in never fired on this host, and the dirs that
-# write temporary SQLite databases paid the builds volume for it: measured here at
-# 11 ms per fsync against 0.41 ms on tmpfs, 27x. control-plane:unit is the clearest
-# case -- 582 s of wall clock using 0.55 of its 2 CPU cores, so latency-bound, not
-# compute-bound. Bound the size: this host has no swap, and the cap turns a runaway
-# job into its own ENOSPC instead of an OOM for the whole runner.
-#
-# shm_size is a count of bytes, and it is /dev/shm for a Chromium in the job.
-# The 64 MiB default is far below what Playwright needs.
+# The four per-runner limits are sized to what that tier alone could fill. The
+# top-level `concurrent` is the single governor.
 concurrent = 16
-# request_concurrency is a per-runner key, not a top-level one. Set here it was
-# rejected by `gitlab-runner lint` as an unknown key and silently ignored; each
-# [[runners]] block below carries its own.
-# request_concurrency = 2
 check_interval = 3
 log_level = "info"
 
@@ -83,9 +47,9 @@ log_level = "info"
   session_timeout = 1800
 
 [[runners]]
-  name = "linux tiny (MS-A2: Docker)"
+  name = "linux tiny (MS-A2 VM: Docker)"
   url = "https://gitlab.com"
-  token = "<RUNNER_TOKEN_FROM_GITLAB>"
+  token = "<RUNNER_TINY_TOKEN>"
   executor = "docker"
   environment = ["ADEA_RUNNER_PLATFORM=linux/amd64"]
   limit = 16
@@ -98,14 +62,18 @@ log_level = "info"
     memory = "1g"
     pull_policy = ["if-not-present"]
     extra_hosts = ["host.docker.internal:host-gateway"]
-    volumes = ["/srv/mise:/mise", "/srv/builds:/builds", "/srv/tmpfs:/tmp/adea-test"]
+    volumes = ["/srv/mise:/mise"]
     shm_size = 0
     tls_verify = false
+    cgroup_parent = "ci.slice"
+    security_opt = ["no-new-privileges:true"]
+    [runners.docker.tmpfs]
+      "/tmp/adea-test" = "rw,nosuid,nodev,size=4g,exec,mode=1777"
 
 [[runners]]
-  name = "linux small (MS-A2: Docker)"
+  name = "linux small (MS-A2 VM: Docker)"
   url = "https://gitlab.com"
-  token = "<RUNNER_TOKEN_FROM_GITLAB>"
+  token = "<RUNNER_SMALL_TOKEN>"
   executor = "docker"
   environment = ["ADEA_RUNNER_PLATFORM=linux/amd64"]
   limit = 16
@@ -118,14 +86,18 @@ log_level = "info"
     memory = "2g"
     pull_policy = ["if-not-present"]
     extra_hosts = ["host.docker.internal:host-gateway"]
-    volumes = ["/srv/mise:/mise", "/srv/builds:/builds", "/srv/tmpfs:/tmp/adea-test"]
+    volumes = ["/srv/mise:/mise"]
     shm_size = 268435456
     tls_verify = false
+    cgroup_parent = "ci.slice"
+    security_opt = ["no-new-privileges:true"]
+    [runners.docker.tmpfs]
+      "/tmp/adea-test" = "rw,nosuid,nodev,size=4g,exec,mode=1777"
 
 [[runners]]
-  name = "linux medium (MS-A2: Docker)"
+  name = "linux medium (MS-A2 VM: Docker)"
   url = "https://gitlab.com"
-  token = "<RUNNER_TOKEN_FROM_GITLAB>"
+  token = "<RUNNER_MEDIUM_TOKEN>"
   executor = "docker"
   environment = ["ADEA_RUNNER_PLATFORM=linux/amd64"]
   limit = 8
@@ -137,15 +109,19 @@ log_level = "info"
     cpus = "2"
     memory = "4g"
     pull_policy = ["if-not-present"]
-    volumes = ["/srv/mise:/mise", "/srv/builds:/builds", "/srv/tmpfs:/tmp/adea-test"]
     extra_hosts = ["host.docker.internal:host-gateway"]
+    volumes = ["/srv/mise:/mise"]
     shm_size = 536870912
     tls_verify = false
+    cgroup_parent = "ci.slice"
+    security_opt = ["no-new-privileges:true"]
+    [runners.docker.tmpfs]
+      "/tmp/adea-test" = "rw,nosuid,nodev,size=4g,exec,mode=1777"
 
 [[runners]]
-  name = "linux medium+ (MS-A2: Docker)"
+  name = "linux medium+ (MS-A2 VM: Docker)"
   url = "https://gitlab.com"
-  token = "<RUNNER_TOKEN_FROM_GITLAB>"
+  token = "<RUNNER_MEDIUM_PLUS_TOKEN>"
   executor = "docker"
   environment = ["ADEA_RUNNER_PLATFORM=linux/amd64"]
   limit = 5
@@ -157,7 +133,11 @@ log_level = "info"
     cpus = "3"
     memory = "6g"
     pull_policy = ["if-not-present"]
-    volumes = ["/srv/mise:/mise", "/srv/builds:/builds", "/srv/tmpfs:/tmp/adea-test"]
     extra_hosts = ["host.docker.internal:host-gateway"]
+    volumes = ["/srv/mise:/mise"]
     shm_size = 536870912
     tls_verify = false
+    cgroup_parent = "ci.slice"
+    security_opt = ["no-new-privileges:true"]
+    [runners.docker.tmpfs]
+      "/tmp/adea-test" = "rw,nosuid,nodev,size=4g,exec,mode=1777"

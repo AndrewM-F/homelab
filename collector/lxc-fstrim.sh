@@ -11,10 +11,9 @@
 # first — that is all this script is.
 #
 # Why it matters: without a trim, blocks the guest frees are never returned to the
-# thin pool, and Proxmox reports the volume as full while the guest is not. On
-# 2026-11-26 the gitlab container used 32 GB of a 64 GB volume while
-# `lvs` showed 99.90% allocated, so the pool was holding ~30 GB of dead blocks.
-# One run returned it: 29.9 GiB trimmed, 99.90% -> 53.60%.
+# thin pool, and Proxmox reports the volume as full while the guest is not. One
+# container used 32 GB of a 64 GB volume while `lvs` showed 99.90% allocated, so
+# the pool was holding ~30 GB of dead blocks; one run returned 29.9 GiB.
 #
 # Periodic trim is preferred over mounting with `discard=on`: inline discard costs
 # a TRIM on every free(), which is exactly the wrong trade on a CI host that does

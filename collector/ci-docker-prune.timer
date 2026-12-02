@@ -1,0 +1,11 @@
+[Unit]
+Description=Prune unused CI Docker objects twice an hour
+
+[Timer]
+OnCalendar=*:0/30
+Persistent=true
+RandomizedDelaySec=5m
+AccuracySec=1m
+
+[Install]
+WantedBy=timers.target

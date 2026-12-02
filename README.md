@@ -94,12 +94,12 @@ src/
 collector/
   homelab-collector.py    the collector (runs on the hypervisor)
   homelab-collector.service
-  ci-prune.sh             runner disk guard (runs on the gitlab LXC)
-  ci-prune.service
-  ci-prune.timer
-  ci-admission.py         runner queue governor (runs on the gitlab LXC)
-  ci-admission.service
-  ci-admission.timer
+  ci.slice                cgroup envelope for job containers
+  ci-docker-prune.service native Docker prune, no custom script
+  ci-docker-prune.timer
+  docker-daemon.json      log rotation, no-new-privileges, live-restore
+  fleet-postgres.service  CI PostgreSQL on the runner VM
+  fleet-postgres/         compose file (no secrets)
   lxc-fstrim.sh           returns freed blocks to the thin pool (hypervisor)
   lxc-fstrim.service
   lxc-fstrim.timer
@@ -474,86 +474,75 @@ from the Worker — never ship them to the browser.
 3. If the collector changed: re-copy `collector/config.json` and restart it.
 4. If the dashboard code changed: push to `main`; Cloudflare builds and deploys it.
 
-## The runner disk guard
+## The GitLab runner VM
 
-`collector/ci-prune.{sh,service,timer}` holds the whole disk on the `gitlab` LXC
-under a budget, on a one-minute timer. **The repo copy is the source of truth.**
-Deploy it by copying it over `/usr/local/sbin/ci-prune.sh` — editing the running
-container directly is what let the deployed script drift a version ahead of this
-repository for a day, and the drift reintroduced a bug that was already fixed.
+The runner is VM `104` (`ubuntu-server` on the hypervisor): Ubuntu 26.04 LTS,
+16 vCPU, 24 GiB maximum RAM with a 16 GiB balloon floor, and a 128 GiB thin
+disk. The disk is `discard=on`; the guest runs `fstrim.timer` weekly, so the
+Proxmox thin pool gets freed blocks back without the old host-side helper.
 
-The guard is deliberately **checkout-only**: it removes cold duplicate checkouts
-and aged job temp folders, and never writes to the Docker image store. On the
-128 GB rootfs the warm test cache, checkouts, Docker images and OS settle around
-51 GB, while a desktop release build can add another 12 GB or more. The guard
-starts collecting at **40 GiB free** and stops at **48 GiB free**, leaving room
-for that burst without touching a job container. The thresholds are constants at
-the top of the script; read the idle and quarantine invariants before changing
-them.
+`collector/gitlab-runner.toml` is the source of truth. It runs the Docker
+executor, not a fleet manager:
 
-`lxc-fstrim.timer` is the other half. A container cannot trim its own rootfs:
-FITRIM needs privileges an unprivileged container does not have, so the
-`fstrim.timer` inside the image is enabled but can never fire, and freed blocks
-are never returned to the thin pool. The gitlab volume read 99.90 % allocated
-while the guest used half of it until this timer ran once and returned 29.9 GiB.
-Periodic trim from the host namespace, rather than mounting with `discard=on`: no
-container restart, and no TRIM on every `free()` across gigabyte checkouts.
+- Four tagged tiers (tiny, small, medium, medium+) share one Docker daemon.
+  Each job gets a fresh container; the runner removes the build and cache
+  containers when the job ends.
+- `/srv/mise` is the only host-mounted cache. The old `/srv/builds` bind mount is
+  gone; a persistent checkout was the source of the 25 GiB of duplicate
+  checkouts the old prune guard existed to clean.
+- `/tmp/adea-test` is now a per-job 4 GiB tmpfs, charged to the job's cgroup, not
+  a shared 6 GiB host mount.
+- `cgroup_parent = "ci.slice"` puts every job under `collector/ci.slice`
+  (18 GiB high, 20 GiB max, 4 GiB swap). The runner and Docker stay outside that
+  envelope. This replaces `ci-admission.py`: `concurrent` is fixed at 16 (one per
+  vCPU) and the measured peak was 0.73 GiB/job, so CPU is the binding resource
+  and the slice is the memory backstop.
+- `collector/ci-docker-prune.{service,timer}` runs Docker's own prune twice an
+  hour. It removes unused containers, images older than 72 h, build cache older
+  than 24 h, unused networks, and **dangling volumes labelled
+  `com.gitlab.gitlab-runner.managed=true`**. Running jobs are never touched, and
+  `fleet-pgdata` has no such label, so the database volume is safe by
+  construction. There is no custom prune script and no idle-detection logic.
+- `collector/docker-daemon.json` sets JSON log rotation, `live-restore`, and
+  `no-new-privileges`; the runner config also sets
+  `security_opt = ["no-new-privileges:true"]` and `privileged = false`.
+
+The `fleet-postgres` CI service runs from
+`collector/fleet-postgres/compose.yaml` and
+`collector/fleet-postgres.service`, with its data in the `fleet-pgdata` volume.
+It publishes on `172.17.0.1:55432`, not on every interface, and jobs reach it
+through `host.docker.internal:55432`.
+
+### Autoscaling decision
+
+The Proxmox fleeting plugins can clone a cloud-init VM per job. They were
+evaluated and deliberately not used here: the hypervisor has 92 GiB of RAM and
+the other guests already use most of it, so a per-job VM fleet would mean one
+guest boot (tens of seconds) and one full OS per job, replacing a sub-second
+container with a much larger bill. The Docker executor already gives every job a
+clean container and removes it afterwards; the disk growth came from cached
+layers and the host checkout mount, which the prune timer and the removed
+`/srv/builds` address directly. If a second runner host is added later, the same
+`gitlab-runner.toml` tiers can be split across it without changing the jobs.
+
+### LXC trim
+
+`collector/lxc-fstrim.{service,timer}` is still deployed for the remaining
+containers (Pi-hole, Tailscale, Uptime Kuma, Vaultwarden). A container cannot
+trim its own rootfs: FITRIM needs privileges an unprivileged container does not
+have, so the host enters the container's mount namespace once a week. The runner
+VM does not use this helper; it trims itself.
+
+Deploy or update the runner config with:
 
 ```bash
-scp collector/ci-prune.sh root@<hypervisor>:/root/
-pct push <gitlab-vmid> /root/ci-prune.sh /usr/local/sbin/ci-prune.sh
+gitlab-runner lint --config collector/gitlab-runner.toml
+scp collector/gitlab-runner.toml root@192.168.4.38:/etc/gitlab-runner/config.toml.new
+ssh root@192.168.4.38 'gitlab-runner lint --config /etc/gitlab-runner/config.toml.new && install -m600 /etc/gitlab-runner/config.toml.new /etc/gitlab-runner/config.toml && systemctl reload gitlab-runner'
 ```
 
-Rehearse a change with `DRY_RUN=1 /usr/local/sbin/ci-prune.sh`, which prints every
-action it would take and performs none.
-
-## The runner queue governor
-
-GitLab has no resource model for runners. `concurrent` and each runner's `limit`
-are plain semaphores and tag matching is a hard partition, so nothing in GitLab can
-say "24 tiny jobs fit alongside 4 medium+". The only admission control it offers is
-the size of the slot pool: **a runner takes a job when it polls, and not before.**
-That is the queue we manage — shrink `concurrent` and jobs wait in GitLab, which is
-exactly where they should wait.
-
-So `collector/ci-admission.{py,service,timer}` is the middleware, in the only form
-GitLab permits:
-
-- **Per-runner `limit`s are not the constraint.** Each is set to what that tier alone
-  could fill — cores / per-slot CPU, memory / per-slot GiB — so any one tier can use
-  the whole host when it is the only one with work. That is 24/12/6/4.
-- **`concurrent` is the single governor**, rewritten at runtime from measured CPU
-  **utilisation**: below `LOW_UTIL` add two slots, above `HIGH_UTIL` shed two, else
-  hold. Shedding never kills a job; it stops new pickups until the count falls, so the
-  queue builds in GitLab, which is where it belongs.
-
-Why utilisation, and not the two obvious alternatives — both rejected on measurement:
-
-```
-summing each job's CPU quota   overestimates 4x on some jobs, and cannot tell
-                               a job saturating its 2-core cap (188%, 196%)
-                               from one that is fsync-bound (0.64%)
-cgroup cpu.pressure            conflates "this job over-threads its own quota"
-                               with "the host has no cores left": one job with 8
-                               threads on a 2-core quota reads as starvation while
-                               ten cores idle
-aggregate CPU utilisation      what the question actually asks: is the compute
-                               there and sitting idle
-```
-
-Utilisation is `usage_usec` over wall-clock divided by the cores, so the governor is a
-plain feedback loop with no model of job types. It is deliberately asymmetric —
-adding is cheap, shedding protects the latency of jobs already running — and
-rate-limited by a cooldown so it cannot flap.
-
-`cpu.pressure` is still logged as context, and memory is checked as a **backstop**:
-anon peaked at **5.9 GiB of 24 across 8 concurrent jobs, ~0.73 GiB/job**, so CPU is the
-binding resource on this host, not RAM. The backstop exists for what that sampling did
-not cover — a leaking job, a ballooning build — because an OOM here kills the runner
-and every job on it, and the container has no swap.
-
-README-grade warning: `concurrent` in `collector/gitlab-runner.toml` is the
-**maximum**, not necessarily the live value. Read it off the box when debugging.
+The tracked file has four token placeholders; the deployed copy has the real
+runner authentication tokens and is root-owned, mode 0600.
 
 ## What is deliberately not here
 
