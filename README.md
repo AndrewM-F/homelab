@@ -62,7 +62,7 @@ runs. Names stay generic on purpose — addresses and VMIDs live only in
 | storage | VM | NAS and media | Machines |
 | windows | VM | Windows build target, native runner | Machines |
 | laptop | device | macOS + ARM build target, native runner | Machines |
-| ubuntu-server | VM | GitLab runners: Docker, four tiers, ephemeral job containers | Machines |
+| ubuntu-server | VM | GitLab runners: Docker tiers, ephemeral job containers, plus the fleet-fix shell runner | Machines |
 | dns | LXC | Pi-hole | LXC Containers |
 | tunnel | LXC | Tailscale, the tailnet entry point | LXC Containers |
 | uptime | LXC | Uptime Kuma | LXC Containers |
@@ -70,7 +70,9 @@ runs. Names stay generic on purpose — addresses and VMIDs live only in
 
 The runner's own config is versioned at `collector/gitlab-runner.toml` with the
 four runner tokens replaced by placeholders — paste the real ones in from GitLab
-before deploying. Validate with `gitlab-runner lint` before reloading.
+before deploying. Validate with `gitlab-runner lint` before reloading. The
+fleet-fix shell runner has its own config and unit,
+`collector/gitlab-runner-fleet-fix.{toml,service}`.
 
 The GitLab runners run the whole pipeline: merge request validation and the
 merge train, the nightly fleet qualification, npm publishing over OIDC, and the
@@ -104,6 +106,8 @@ collector/
   lxc-fstrim.service
   lxc-fstrim.timer
   gitlab-runner.toml      runner config (tokens are placeholders)
+  gitlab-runner-fleet-fix.toml    fixer shell runner config (token is a placeholder)
+  gitlab-runner-fleet-fix.service fixer shell runner, unprivileged adea-fixer
 scripts/
   sync.ts                 inventory → .dev.vars, KV, Worker secrets, collector config
   tunnel.ts               inventory → tunnel ingress + DNS records
@@ -543,6 +547,64 @@ ssh root@192.168.4.38 'gitlab-runner lint --config /etc/gitlab-runner/config.tom
 
 The tracked file has four token placeholders; the deployed copy has the real
 runner authentication tokens and is root-owned, mode 0600.
+
+### Fleet fix host runner
+
+The self-healing fixer reaches this VM through a second runner instance, run as
+the unprivileged `adea-fixer` user. It is the host-CLI route behind
+`FLEET_FIX_HOST=1`: there is no container, the job runs the OpenCode agent
+directly on the host, and that user account is the boundary.
+
+- **Runner record** — project runner on `adea-ai/misc/test-suite` (id 60820496),
+  tag `adea-fleet-fix-host`, `run_untagged = false`, `locked = true`,
+  `access_level = ref_protected`, `limit = 1`. It is created with
+  `POST /user/runners`, which returns the `glrt-...` authentication token;
+  `gitlab-runner register` then only writes that token, the name and the
+  executor, because tags, lock and protected-ref access are server-side
+  settings that `register` refuses.
+- **User** — `adea-fixer`, password locked, not in `sudo` or `docker`, home mode
+  `0700`. Its home holds the OpenCode sign-in (`~/.local/share/opencode/auth.json`,
+  the `opencode-go` API key) and the model fence.
+- **Tools** — `mise` with node 26.13.1 and bun 1.4.5, opencode v2 (2.4.3) in
+  `~/.opencode/bin`, plus the system `git` and `python3`.
+- **Model fence** — `~/.config/opencode/opencode.json` carries
+  `fleet_model_selection.opencode_v2_fence_config()`: the plugin at
+  `~/opencode-model-fence` (a copy of test-suite's
+  `shadow/opencode-model-fence`), `agents.title` and `agents.summary` disabled,
+  and `provider.use` deny-by-default with `opencode` and `opencode-go` allowed.
+  With the fence loaded, `opencode models` lists exactly the two DeepSeek V4
+  Flash routes instead of the full catalog. That is the check to run after any
+  config change.
+- **Managed service** — opencode v2 keeps one background server per user and
+  reads its config at startup, so run `opencode service restart` after editing
+  `opencode.json`. It uses port 49380; the default 49374 is taken by the root
+  install on this VM.
+- **`.bash_logout`** — stock Ubuntu runs `/usr/bin/clear_console -q` when a login
+  shell exits. The shell executor has no TTY, `clear_console` exits 1, and the
+  runner then fails every job in "prepare environment" before the script starts.
+  The file is replaced with a comment; do not restore it.
+- **Systemd** — `collector/gitlab-runner-fleet-fix.service` runs
+  `/usr/bin/gitlab-runner run` as `adea-fixer`, with its own config and
+  `/home/adea-fixer/builds` working directory. It is independent of
+  `gitlab-runner.service`, so restarting it never touches the Docker tiers. The
+  unit caps memory at 12 GiB high / 16 GiB max and tasks at 8192 as a backstop
+  for a runaway agent.
+
+Deploy it with:
+
+```bash
+gitlab-runner lint --config collector/gitlab-runner-fleet-fix.toml
+scp collector/gitlab-runner-fleet-fix.toml root@192.168.4.38:/home/adea-fixer/.gitlab-runner/config.toml.new
+ssh root@192.168.4.38 'gitlab-runner lint --config /home/adea-fixer/.gitlab-runner/config.toml.new && install -o adea-fixer -g adea-fixer -m600 /home/adea-fixer/.gitlab-runner/config.toml.new /home/adea-fixer/.gitlab-runner/config.toml && systemctl restart gitlab-runner-fleet-fix'
+```
+
+The tracked file has a token placeholder; the deployed copy has the real
+authentication token and is owned by `adea-fixer`, mode 0600.
+
+The job itself only exists once test-suite enables the host route. The project
+CI variables `FLEET_FIX_HOST=1` (and `FLEET_FREE_FIRST=1` with
+`FLEET_GO_EXTRA_USAGE_DISABLED=1` for free-first) are not set by this setup;
+until they are, the Docker `fleet-fix` job keeps running.
 
 ## What is deliberately not here
 
