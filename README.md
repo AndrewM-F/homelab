@@ -481,9 +481,11 @@ from the Worker — never ship them to the browser.
 ## The GitLab runner VM
 
 The runner is VM `104` (`ubuntu-server` on the hypervisor): Ubuntu 26.04 LTS,
-16 vCPU, 24 GiB maximum RAM with a 16 GiB balloon floor, and a 128 GiB thin
-disk. The disk is `discard=on`; the guest runs `fstrim.timer` weekly, so the
-Proxmox thin pool gets freed blocks back without the old host-side helper.
+16 vCPU, 24 GiB maximum RAM with a 16 GiB balloon floor, and a 256 GiB thin
+disk (expanded from 128 GiB on 2026-12-19; partition `/dev/sda1` and ext4 were
+grown online to 254.9 GiB and `fstrim` returns freed blocks). The disk is
+`discard=on`; the guest runs `fstrim.timer` weekly, so the Proxmox thin pool
+gets freed blocks back without the old host-side helper.
 
 `collector/gitlab-runner.toml` is the source of truth. It runs the Docker
 executor, not a fleet manager:
@@ -501,15 +503,39 @@ executor, not a fleet manager:
   envelope. This replaces `ci-admission.py`: `concurrent` is fixed at 16 (one per
   vCPU) and the measured peak was 0.73 GiB/job, so CPU is the binding resource
   and the slice is the memory backstop.
-- `collector/ci-docker-prune.{service,timer}` runs Docker's own prune twice an
-  hour. It removes unused containers, images older than 72 h, build cache older
-  than 24 h, unused networks, and **dangling volumes labelled
-  `com.gitlab.gitlab-runner.managed=true`**. Running jobs are never touched, and
-  `fleet-pgdata` has no such label, so the database volume is safe by
-  construction. There is no custom prune script and no idle-detection logic.
+- `collector/ci-docker-prune.{service,timer}` runs every 5 minutes. It removes
+  expired containers (6 h), dangling images (24 h), old build cache (24 h),
+  unused networks (6 h), and **dangling volumes labelled
+  `com.gitlab.gitlab-runner.managed=true`** (plus legacy `runner-*-cache-*`
+  dangling volumes). Running jobs are never touched, and `fleet-pgdata` has no
+  such label/name, so the database volume is safe by construction. Pinned /
+  repo-named CI images are kept intentionally as a cache; only dangling layers
+  are pruned. The 30-minute interval previously allowed job volumes to
+  accumulate up to ~22 GiB between runs and was a direct cause of the 128 GiB
+  ENOSPC events.
+- `collector/ci-cache-prune.{service,timer}` runs daily at 04:15. It enforces
+  age+size caps on `/srv/mise/cache` (bun 12 GiB/14 d, cargo target 14 GiB/30 d,
+  uv 4 GiB/30 d, gradle wrapper/caches, download CAS, registry caches) and the
+  fixer's `~/.bun/install/cache` (5 GiB/14 d), and removes stale
+  `/var/lib/adea-replay/cp-baseline.*` directories older than 7 days. Entries
+  touched in the last 48 h are never evicted by a size cap, so it is safe while
+  jobs run. It also removes unused Docker images older than 45 days and caps the
+  image store at 25 GiB, while keeping images referenced by any container. The
+  old weekly `mise-cache-prune` (atime +45 days, no cap) never
+  matched anything and has been removed.
 - `collector/docker-daemon.json` sets JSON log rotation, `live-restore`, and
   `no-new-privileges`; the runner config also sets
-  `security_opt = ["no-new-privileges:true"]` and `privileged = false`.
+  `security_opt = ["no-new-privileges=true"]` and `privileged = false`.
+- Host log limits live in `collector/ubuntu-server/`: rsyslog drops the high-
+  volume Docker veth/scope/containerd/dockerd-info lines, logrotate caps
+  rsyslog files at 50 MiB x 4 rotations, journald keeps warnings/errors only
+  (`MaxLevelStore=warning`, 1 GiB cap), and `networkd-dispatcher` is disabled
+  (it had no useful scripts and spent ~5h45m CPU spawning `networkctl` for
+  every Docker veth). These changes cut `/var/log` from 5.5 GiB to ~0.5 GiB.
+  Deployed configuration map: `10-ci-noise-filter.conf` ->
+  `/etc/rsyslog.d/`, `logrotate-rsyslog` -> `/etc/logrotate.d/rsyslog`,
+  `journald-99-ci.conf` -> `/etc/systemd/journald.conf.d/99-ci.conf`, and the
+  `*-filter*.conf` drop-ins -> the matching `/etc/systemd/system/<unit>.service.d/10-filter*.conf`.
 
 The `fleet-postgres` CI service runs from
 `collector/fleet-postgres/compose.yaml` and
@@ -524,10 +550,12 @@ evaluated and deliberately not used here: the hypervisor has 92 GiB of RAM and
 the other guests already use most of it, so a per-job VM fleet would mean one
 guest boot (tens of seconds) and one full OS per job, replacing a sub-second
 container with a much larger bill. The Docker executor already gives every job a
-clean container and removes it afterwards; the disk growth came from cached
-layers and the host checkout mount, which the prune timer and the removed
-`/srv/builds` address directly. If a second runner host is added later, the same
-`gitlab-runner.toml` tiers can be split across it without changing the jobs.
+clean container and removes it afterwards; the real disk growth came from
+per-job Docker volumes piling up between 30-minute prunes, uncapped tool caches
+under `/srv/mise`, and unbounded syslog/journal churn, which the 5-minute prune,
+`ci-cache-prune` caps, and log filters now bound. If a second runner host is
+added later, the same `gitlab-runner.toml` tiers can be split across it without
+changing the jobs.
 
 ### LXC trim
 
@@ -636,14 +664,21 @@ headers.
 
 ## Backups
 
-Three jobs, all landing in the hypervisor's `local` storage
-(`/var/lib/vz/dump`), none of them storing a machine's bulk:
+Three jobs. The weekly guest `vzdump` writes to `pve-backup`, a dedicated
+128 GiB thin LV (`pve/backupstore`) formatted ext4 and mounted at
+`/mnt/pve-backup/dump`; Proxmox `local` storage (`/var/lib/vz/dump`) holds only
+the small config archives. This split matters because the 94 GiB root LV
+cannot hold two generations of the VM104 backup during the
+create-before-prune window (the 2026-12-06 job failed with zstd ENOSPC), while
+the thin pool has ~700 GiB free. The weekly job keeps one generation per guest
+(`keep-last=1`), so the peak is current set + one new guest archive. None of
+these jobs stores a machine's bulk:
 
 | Job | What | When | Size | Keep |
 | --- | --- | --- | --- | --- |
-| `vzdump` (Proxmox job) | the guests worth rebuilding | weekly | — | 2 |
-| `pve-config-backup.timer` | `/etc/pve`, network, apt, units | daily 03:30 | — | 7 |
-| `omarchy-config-backup.timer` | omarchy's config, not its repos | daily 03:45 | — | 7 |
+| `vzdump` (Proxmox job) | the guests worth rebuilding, on `pve-backup` (`local-lvm` thin LV) | weekly | ~47 GiB | 1 |
+| `pve-config-backup.timer` | `/etc/pve`, network, apt, units, journald config | daily 03:30 | ~88 KiB | 7 |
+| `omarchy-config-backup.timer` | omarchy's config, not its repos | daily 03:45 | ~50 MiB | 7 |
 
 `pve-config` is the one that makes a rebuild possible at all: VM and container
 definitions live in pmxcfs, so no `vzdump` archive contains them. Restoring on a
