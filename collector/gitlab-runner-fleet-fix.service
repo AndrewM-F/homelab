@@ -1,0 +1,32 @@
+[Unit]
+Description=GitLab Runner (fleet fix host: shell executor, unprivileged adea-fixer)
+Documentation=https://docs.gitlab.com/runner/configuration/advanced-configuration.html
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=adea-fixer
+Group=adea-fixer
+Environment=HOME=/home/adea-fixer
+WorkingDirectory=/home/adea-fixer
+ExecStart=/usr/bin/gitlab-runner run --config /home/adea-fixer/.gitlab-runner/config.toml --working-directory /home/adea-fixer/builds
+Restart=always
+RestartSec=5s
+Nice=5
+
+# The job user is the boundary on this route: there is no container. These limits are the
+# backstop so a runaway agent cannot take the host (and the Docker runners) down with it.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryHigh=12G
+MemoryMax=16G
+TasksMax=8192
+
+[Install]
+WantedBy=multi-user.target

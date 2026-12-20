@@ -32,10 +32,12 @@
 # Job containers are placed under ci.slice (18 GiB high, 20 GiB max, 4 GiB
 # swap). The runner and Docker daemon stay outside that slice.
 #
-# No ci-prune script. ci-docker-prune.timer uses Docker's own --filter until=...
-# twice an hour to remove unused containers, images, build cache, networks and
-# dangling volumes. Running jobs are never touched, and the fleet-postgres data
-# volume is excluded by name.
+# ci-docker-prune.timer runs Docker's own prune every 5 minutes to remove
+# expired containers, dangling images, old build cache, unused networks and
+# dangling runner volumes. Running jobs are never touched, and the
+# fleet-postgres data volume is excluded by label/name. Pinned CI images are
+# kept as a cache; only dangling/untagged layers are pruned.
+# ci-cache-prune.timer bounds /srv/mise caches and stale replay baselines.
 #
 # The four per-runner limits are sized to what that tier alone could fill. The
 # top-level `concurrent` is the single governor.
@@ -66,7 +68,7 @@ log_level = "info"
     shm_size = 0
     tls_verify = false
     cgroup_parent = "ci.slice"
-    security_opt = ["no-new-privileges:true"]
+    security_opt = ["no-new-privileges=true"]
     [runners.docker.tmpfs]
       "/tmp/adea-test" = "rw,nosuid,nodev,size=4g,exec,mode=1777"
 
@@ -90,7 +92,7 @@ log_level = "info"
     shm_size = 268435456
     tls_verify = false
     cgroup_parent = "ci.slice"
-    security_opt = ["no-new-privileges:true"]
+    security_opt = ["no-new-privileges=true"]
     [runners.docker.tmpfs]
       "/tmp/adea-test" = "rw,nosuid,nodev,size=4g,exec,mode=1777"
 
@@ -114,7 +116,7 @@ log_level = "info"
     shm_size = 536870912
     tls_verify = false
     cgroup_parent = "ci.slice"
-    security_opt = ["no-new-privileges:true"]
+    security_opt = ["no-new-privileges=true"]
     [runners.docker.tmpfs]
       "/tmp/adea-test" = "rw,nosuid,nodev,size=4g,exec,mode=1777"
 
@@ -138,6 +140,6 @@ log_level = "info"
     shm_size = 536870912
     tls_verify = false
     cgroup_parent = "ci.slice"
-    security_opt = ["no-new-privileges:true"]
+    security_opt = ["no-new-privileges=true"]
     [runners.docker.tmpfs]
       "/tmp/adea-test" = "rw,nosuid,nodev,size=4g,exec,mode=1777"

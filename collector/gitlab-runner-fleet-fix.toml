@@ -1,0 +1,58 @@
+# GitLab Runner: self-healing fixer host (project adea-ai/misc/test-suite,
+# tag adea-fleet-fix-host). Deployed at
+# /home/adea-fixer/.gitlab-runner/config.toml, owned by adea-fixer, mode 0600.
+#
+# This is a second runner *instance* next to /etc/gitlab-runner/config.toml: it
+# runs as the unprivileged adea-fixer user, not as root, and has its own
+# `concurrent`. The job (fleet-fix-host in test-suite's .gitlab-ci.yml) runs the
+# repair agent with no container, so that user is the boundary: no sudo, no
+# docker group, its own home and its own OpenCode sign-in.
+#
+# Runner record on gitlab.com (set through the API, not by `register`):
+#   project runner, project adea-ai/misc/test-suite, id 60820496
+#   tag_list = [adea-fleet-fix-host], run_untagged = false, locked = true,
+#   access_level = ref_protected
+# A runner authentication token (glrt-...) is what `register` writes here; the
+# tracked copy keeps a placeholder. Paste the real token into the deployed copy
+# only, never into git.
+#
+# Validate before deploying:
+#
+#   gitlab-runner lint --config collector/gitlab-runner-fleet-fix.toml
+#   ssh root@192.168.4.38 gitlab-runner lint --config /home/adea-fixer/.gitlab-runner/config.toml
+#
+# Then restart only the fixer runner (it does not disturb the Docker runners):
+#
+#   ssh root@192.168.4.38 systemctl restart gitlab-runner-fleet-fix
+#
+# `concurrent` and the runner `limit` are both 1 on purpose: one repair at a
+# time. The fleet-fix-host job already holds the fleet-qualification
+# resource_group, so a second slot would only add load, not throughput.
+#
+# PATH is set here rather than in a shell rc file so it holds for the
+# non-interactive login shell the executor starts. opencode and mise are
+# per-user installs in /home/adea-fixer, not system packages.
+concurrent = 1
+check_interval = 3
+log_level = "info"
+
+[session_server]
+  session_timeout = 1800
+
+[[runners]]
+  name = "linux fleet fix host (ubuntu-server: shell)"
+  url = "https://gitlab.com"
+  id = 60820496
+  token = "<FLEET_FIX_RUNNER_TOKEN>"
+  executor = "shell"
+  shell = "bash"
+  limit = 1
+  request_concurrency = 1
+  output_limit = 8192
+  environment = [
+    "PATH=/home/adea-fixer/.local/bin:/home/adea-fixer/.opencode/bin:/home/adea-fixer/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "LANG=C.UTF-8",
+    "LC_ALL=C.UTF-8",
+  ]
+  [runners.cache]
+    MaxUploadedArchiveSize = 0

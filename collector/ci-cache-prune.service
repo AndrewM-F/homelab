@@ -1,0 +1,10 @@
+[Unit]
+Description=Prune stale and oversized CI build/test caches
+ConditionPathExists=/srv/mise
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/bin/python3 /usr/local/sbin/ci-cache-prune
+TimeoutStartSec=30min

@@ -62,7 +62,7 @@ runs. Names stay generic on purpose — addresses and VMIDs live only in
 | storage | VM | NAS and media | Machines |
 | windows | VM | Windows build target, native runner | Machines |
 | laptop | device | macOS + ARM build target, native runner | Machines |
-| ubuntu-server | VM | GitLab runners: Docker, four tiers, ephemeral job containers | Machines |
+| ubuntu-server | VM | GitLab runners: Docker tiers, ephemeral job containers, plus the fleet-fix shell runner | Machines |
 | dns | LXC | Pi-hole | LXC Containers |
 | tunnel | LXC | Tailscale, the tailnet entry point | LXC Containers |
 | uptime | LXC | Uptime Kuma | LXC Containers |
@@ -70,7 +70,9 @@ runs. Names stay generic on purpose — addresses and VMIDs live only in
 
 The runner's own config is versioned at `collector/gitlab-runner.toml` with the
 four runner tokens replaced by placeholders — paste the real ones in from GitLab
-before deploying. Validate with `gitlab-runner lint` before reloading.
+before deploying. Validate with `gitlab-runner lint` before reloading. The
+fleet-fix shell runner has its own config and unit,
+`collector/gitlab-runner-fleet-fix.{toml,service}`.
 
 The GitLab runners run the whole pipeline: merge request validation and the
 merge train, the nightly fleet qualification, npm publishing over OIDC, and the
@@ -104,6 +106,8 @@ collector/
   lxc-fstrim.service
   lxc-fstrim.timer
   gitlab-runner.toml      runner config (tokens are placeholders)
+  gitlab-runner-fleet-fix.toml    fixer shell runner config (token is a placeholder)
+  gitlab-runner-fleet-fix.service fixer shell runner, unprivileged adea-fixer
 scripts/
   sync.ts                 inventory → .dev.vars, KV, Worker secrets, collector config
   tunnel.ts               inventory → tunnel ingress + DNS records
@@ -477,9 +481,11 @@ from the Worker — never ship them to the browser.
 ## The GitLab runner VM
 
 The runner is VM `104` (`ubuntu-server` on the hypervisor): Ubuntu 26.04 LTS,
-16 vCPU, 24 GiB maximum RAM with a 16 GiB balloon floor, and a 128 GiB thin
-disk. The disk is `discard=on`; the guest runs `fstrim.timer` weekly, so the
-Proxmox thin pool gets freed blocks back without the old host-side helper.
+16 vCPU, 24 GiB maximum RAM with a 16 GiB balloon floor, and a 256 GiB thin
+disk (expanded from 128 GiB on 2026-12-19; partition `/dev/sda1` and ext4 were
+grown online to 254.9 GiB and `fstrim` returns freed blocks). The disk is
+`discard=on`; the guest runs `fstrim.timer` weekly, so the Proxmox thin pool
+gets freed blocks back without the old host-side helper.
 
 `collector/gitlab-runner.toml` is the source of truth. It runs the Docker
 executor, not a fleet manager:
@@ -497,15 +503,39 @@ executor, not a fleet manager:
   envelope. This replaces `ci-admission.py`: `concurrent` is fixed at 16 (one per
   vCPU) and the measured peak was 0.73 GiB/job, so CPU is the binding resource
   and the slice is the memory backstop.
-- `collector/ci-docker-prune.{service,timer}` runs Docker's own prune twice an
-  hour. It removes unused containers, images older than 72 h, build cache older
-  than 24 h, unused networks, and **dangling volumes labelled
-  `com.gitlab.gitlab-runner.managed=true`**. Running jobs are never touched, and
-  `fleet-pgdata` has no such label, so the database volume is safe by
-  construction. There is no custom prune script and no idle-detection logic.
+- `collector/ci-docker-prune.{service,timer}` runs every 5 minutes. It removes
+  expired containers (6 h), dangling images (24 h), old build cache (24 h),
+  unused networks (6 h), and **dangling volumes labelled
+  `com.gitlab.gitlab-runner.managed=true`** (plus legacy `runner-*-cache-*`
+  dangling volumes). Running jobs are never touched, and `fleet-pgdata` has no
+  such label/name, so the database volume is safe by construction. Pinned /
+  repo-named CI images are kept intentionally as a cache; only dangling layers
+  are pruned. The 30-minute interval previously allowed job volumes to
+  accumulate up to ~22 GiB between runs and was a direct cause of the 128 GiB
+  ENOSPC events.
+- `collector/ci-cache-prune.{service,timer}` runs daily at 04:15. It enforces
+  age+size caps on `/srv/mise/cache` (bun 12 GiB/14 d, cargo target 14 GiB/30 d,
+  uv 4 GiB/30 d, gradle wrapper/caches, download CAS, registry caches) and the
+  fixer's `~/.bun/install/cache` (5 GiB/14 d), and removes stale
+  `/var/lib/adea-replay/cp-baseline.*` directories older than 7 days. Entries
+  touched in the last 48 h are never evicted by a size cap, so it is safe while
+  jobs run. It also removes unused Docker images older than 45 days and caps the
+  image store at 25 GiB, while keeping images referenced by any container. The
+  old weekly `mise-cache-prune` (atime +45 days, no cap) never
+  matched anything and has been removed.
 - `collector/docker-daemon.json` sets JSON log rotation, `live-restore`, and
   `no-new-privileges`; the runner config also sets
-  `security_opt = ["no-new-privileges:true"]` and `privileged = false`.
+  `security_opt = ["no-new-privileges=true"]` and `privileged = false`.
+- Host log limits live in `collector/ubuntu-server/`: rsyslog drops the high-
+  volume Docker veth/scope/containerd/dockerd-info lines, logrotate caps
+  rsyslog files at 50 MiB x 4 rotations, journald keeps warnings/errors only
+  (`MaxLevelStore=warning`, 1 GiB cap), and `networkd-dispatcher` is disabled
+  (it had no useful scripts and spent ~5h45m CPU spawning `networkctl` for
+  every Docker veth). These changes cut `/var/log` from 5.5 GiB to ~0.5 GiB.
+  Deployed configuration map: `10-ci-noise-filter.conf` ->
+  `/etc/rsyslog.d/`, `logrotate-rsyslog` -> `/etc/logrotate.d/rsyslog`,
+  `journald-99-ci.conf` -> `/etc/systemd/journald.conf.d/99-ci.conf`, and the
+  `*-filter*.conf` drop-ins -> the matching `/etc/systemd/system/<unit>.service.d/10-filter*.conf`.
 
 The `fleet-postgres` CI service runs from
 `collector/fleet-postgres/compose.yaml` and
@@ -520,10 +550,12 @@ evaluated and deliberately not used here: the hypervisor has 92 GiB of RAM and
 the other guests already use most of it, so a per-job VM fleet would mean one
 guest boot (tens of seconds) and one full OS per job, replacing a sub-second
 container with a much larger bill. The Docker executor already gives every job a
-clean container and removes it afterwards; the disk growth came from cached
-layers and the host checkout mount, which the prune timer and the removed
-`/srv/builds` address directly. If a second runner host is added later, the same
-`gitlab-runner.toml` tiers can be split across it without changing the jobs.
+clean container and removes it afterwards; the real disk growth came from
+per-job Docker volumes piling up between 30-minute prunes, uncapped tool caches
+under `/srv/mise`, and unbounded syslog/journal churn, which the 5-minute prune,
+`ci-cache-prune` caps, and log filters now bound. If a second runner host is
+added later, the same `gitlab-runner.toml` tiers can be split across it without
+changing the jobs.
 
 ### LXC trim
 
@@ -543,6 +575,64 @@ ssh root@192.168.4.38 'gitlab-runner lint --config /etc/gitlab-runner/config.tom
 
 The tracked file has four token placeholders; the deployed copy has the real
 runner authentication tokens and is root-owned, mode 0600.
+
+### Fleet fix host runner
+
+The self-healing fixer reaches this VM through a second runner instance, run as
+the unprivileged `adea-fixer` user. It is the host-CLI route behind
+`FLEET_FIX_HOST=1`: there is no container, the job runs the OpenCode agent
+directly on the host, and that user account is the boundary.
+
+- **Runner record** — project runner on `adea-ai/misc/test-suite` (id 60820496),
+  tag `adea-fleet-fix-host`, `run_untagged = false`, `locked = true`,
+  `access_level = ref_protected`, `limit = 1`. It is created with
+  `POST /user/runners`, which returns the `glrt-...` authentication token;
+  `gitlab-runner register` then only writes that token, the name and the
+  executor, because tags, lock and protected-ref access are server-side
+  settings that `register` refuses.
+- **User** — `adea-fixer`, password locked, not in `sudo` or `docker`, home mode
+  `0700`. Its home holds the OpenCode sign-in (`~/.local/share/opencode/auth.json`,
+  the `opencode-go` API key) and the model fence.
+- **Tools** — `mise` with node 26.13.1 and bun 1.4.5, opencode v2 (2.4.3) in
+  `~/.opencode/bin`, plus the system `git` and `python3`.
+- **Model fence** — `~/.config/opencode/opencode.json` carries
+  `fleet_model_selection.opencode_v2_fence_config()`: the plugin at
+  `~/opencode-model-fence` (a copy of test-suite's
+  `shadow/opencode-model-fence`), `agents.title` and `agents.summary` disabled,
+  and `provider.use` deny-by-default with `opencode` and `opencode-go` allowed.
+  With the fence loaded, `opencode models` lists exactly the two DeepSeek V4
+  Flash routes instead of the full catalog. That is the check to run after any
+  config change.
+- **Managed service** — opencode v2 keeps one background server per user and
+  reads its config at startup, so run `opencode service restart` after editing
+  `opencode.json`. It uses port 49380; the default 49374 is taken by the root
+  install on this VM.
+- **`.bash_logout`** — stock Ubuntu runs `/usr/bin/clear_console -q` when a login
+  shell exits. The shell executor has no TTY, `clear_console` exits 1, and the
+  runner then fails every job in "prepare environment" before the script starts.
+  The file is replaced with a comment; do not restore it.
+- **Systemd** — `collector/gitlab-runner-fleet-fix.service` runs
+  `/usr/bin/gitlab-runner run` as `adea-fixer`, with its own config and
+  `/home/adea-fixer/builds` working directory. It is independent of
+  `gitlab-runner.service`, so restarting it never touches the Docker tiers. The
+  unit caps memory at 12 GiB high / 16 GiB max and tasks at 8192 as a backstop
+  for a runaway agent.
+
+Deploy it with:
+
+```bash
+gitlab-runner lint --config collector/gitlab-runner-fleet-fix.toml
+scp collector/gitlab-runner-fleet-fix.toml root@192.168.4.38:/home/adea-fixer/.gitlab-runner/config.toml.new
+ssh root@192.168.4.38 'gitlab-runner lint --config /home/adea-fixer/.gitlab-runner/config.toml.new && install -o adea-fixer -g adea-fixer -m600 /home/adea-fixer/.gitlab-runner/config.toml.new /home/adea-fixer/.gitlab-runner/config.toml && systemctl restart gitlab-runner-fleet-fix'
+```
+
+The tracked file has a token placeholder; the deployed copy has the real
+authentication token and is owned by `adea-fixer`, mode 0600.
+
+The job itself only exists once test-suite enables the host route. The project
+CI variables `FLEET_FIX_HOST=1` (and `FLEET_FREE_FIRST=1` with
+`FLEET_GO_EXTRA_USAGE_DISABLED=1` for free-first) are not set by this setup;
+until they are, the Docker `fleet-fix` job keeps running.
 
 ## What is deliberately not here
 
@@ -574,14 +664,21 @@ headers.
 
 ## Backups
 
-Three jobs, all landing in the hypervisor's `local` storage
-(`/var/lib/vz/dump`), none of them storing a machine's bulk:
+Three jobs. The weekly guest `vzdump` writes to `pve-backup`, a dedicated
+128 GiB thin LV (`pve/backupstore`) formatted ext4 and mounted at
+`/mnt/pve-backup/dump`; Proxmox `local` storage (`/var/lib/vz/dump`) holds only
+the small config archives. This split matters because the 94 GiB root LV
+cannot hold two generations of the VM104 backup during the
+create-before-prune window (the 2026-12-06 job failed with zstd ENOSPC), while
+the thin pool has ~700 GiB free. The weekly job keeps one generation per guest
+(`keep-last=1`), so the peak is current set + one new guest archive. None of
+these jobs stores a machine's bulk:
 
 | Job | What | When | Size | Keep |
 | --- | --- | --- | --- | --- |
-| `vzdump` (Proxmox job) | the guests worth rebuilding | weekly | — | 2 |
-| `pve-config-backup.timer` | `/etc/pve`, network, apt, units | daily 03:30 | — | 7 |
-| `omarchy-config-backup.timer` | omarchy's config, not its repos | daily 03:45 | — | 7 |
+| `vzdump` (Proxmox job) | the guests worth rebuilding, on `pve-backup` (`local-lvm` thin LV) | weekly | ~47 GiB | 1 |
+| `pve-config-backup.timer` | `/etc/pve`, network, apt, units, journald config | daily 03:30 | ~88 KiB | 7 |
+| `omarchy-config-backup.timer` | omarchy's config, not its repos | daily 03:45 | ~50 MiB | 7 |
 
 `pve-config` is the one that makes a rebuild possible at all: VM and container
 definitions live in pmxcfs, so no `vzdump` archive contains them. Restoring on a

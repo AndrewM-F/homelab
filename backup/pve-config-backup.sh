@@ -27,6 +27,7 @@ SOURCES=(
   /etc/fstab
   /etc/apt
   /etc/systemd/system
+  /etc/systemd/journald.conf.d
   /etc/sysctl.d
 )
 

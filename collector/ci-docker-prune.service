@@ -7,12 +7,14 @@ Requires=docker.service
 Type=oneshot
 Nice=10
 IOSchedulingClass=idle
-# Docker's native age filters make this safe while jobs run: only objects older
-# than the filter and not in use by a running container are removed.
-ExecStart=/usr/bin/docker container prune -f --filter until=24h
-ExecStart=/usr/bin/docker image prune -af --filter until=72h
-ExecStart=/usr/bin/docker builder prune -af --filter until=24h
-ExecStart=/usr/bin/docker network prune -f --filter until=24h
-# The runner labels every volume it creates. fleet-pgdata does not carry the
-# label, so the database volume is excluded by construction rather than by name.
+# Only remove objects that are unused or past the age filter. Running jobs,
+# pinned CI images used by containers, and the fleet-postgres volume are safe.
+# Volumes are the main growth during CI peaks, so this runs every 5 minutes.
+ExecStart=/usr/bin/docker container prune -f --filter until=6h
+ExecStart=/usr/bin/docker image prune -f --filter until=24h
+ExecStart=/usr/bin/docker builder prune -f --filter until=24h
+ExecStart=/usr/bin/docker network prune -f --filter until=6h
+# The runner labels every volume it creates; remove those once dangling.
 ExecStart=/bin/sh -c 'docker volume ls -qf dangling=true -f label=com.gitlab.gitlab-runner.managed=true | xargs -r docker volume rm'
+# Also clean legacy runner cache volumes from before the label was applied.
+ExecStart=/bin/sh -c 'docker volume ls -qf dangling=true --filter name=runner- | grep -- "-cache-" | xargs -r docker volume rm'
